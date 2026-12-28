@@ -16,6 +16,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.StructStat;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -23,9 +25,11 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Properties;
 
 /**
  * TV Remote Exoskeleton for XGIMI Z7X (Android 9 / 2GB RAM + Netflix 9.96.1).
@@ -97,6 +101,13 @@ public class NetflixRemoteService extends AccessibilityService {
     private long hudExpireAt = 0L;
 
     private boolean menuLongHandled = false;
+    private int actionKeyCode = KeyEvent.KEYCODE_MENU;
+    private int searchKeyCode = 0;
+    private long lastPrefsInode = -1L;
+    private long lastPrefsMtime = -1L;
+    private long lastPrefsSize = -1L;
+    private long lastPrefsVersion = -1L;
+
     private final Runnable menuLongPressTask = () -> {
         menuLongHandled = true;
         openCompanionSearch();
@@ -174,6 +185,7 @@ public class NetflixRemoteService extends AccessibilityService {
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         updateScreenMetrics();
+        syncRemoteKeyPrefs();
         cursorX = screenW * 0.5f;
         cursorY = screenH * 0.5f;
         ensureOverlay();
@@ -235,16 +247,20 @@ public class NetflixRemoteService extends AccessibilityService {
             return;
         }
         String pkg = pkgCs.toString();
+        CharSequence clsCs = event.getClassName();
+        String cls = clsCs != null ? clsCs.toString() : "";
+
         if (pkg.isEmpty()
                 || "com.android.systemui".equals(pkg)
                 || pkg.contains("inputmethod")
-                || pkg.contains("keyboard")
-                || getPackageName().equals(pkg)) {
+                || pkg.contains("keyboard")) {
             return;
         }
-
-        CharSequence clsCs = event.getClassName();
-        String cls = clsCs != null ? clsCs.toString() : "";
+        // Ignore our own OverlayView notifications, but DO release Netflix key interception
+        // when Companion's own MainActivity or Search AlertDialog enters the foreground!
+        if (getPackageName().equals(pkg) && !cls.contains("MainActivity") && !cls.contains("Dialog")) {
+            return;
+        }
 
         boolean nowNetflix = NETFLIX_PKG.equals(pkg);
         boolean enteringNetflix = nowNetflix && !netflixForeground;
@@ -252,6 +268,8 @@ public class NetflixRemoteService extends AccessibilityService {
             netflixForeground = nowNetflix;
             heldDpadKey = 0;
             nativeDpadHeld = false;
+            suppressedBarRescueKey = 0;
+            handler.removeCallbacks(menuLongPressTask);
             handler.removeCallbacks(cursorMoveTicker);
             handler.removeCallbacks(nativeHoldSyncTicker);
             syncKeepScreenOn();
@@ -265,6 +283,7 @@ public class NetflixRemoteService extends AccessibilityService {
                 return;
             }
             updateScreenMetrics();
+            syncRemoteKeyPrefs();
         }
 
         if (netflixForeground) {
@@ -460,6 +479,8 @@ public class NetflixRemoteService extends AccessibilityService {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             heldDpadKey = 0;
             nativeDpadHeld = false;
+            suppressedBarRescueKey = 0;
+            handler.removeCallbacks(menuLongPressTask);
             handler.removeCallbacks(cursorMoveTicker);
             handler.removeCallbacks(nativeHoldSyncTicker);
             if (action == KeyEvent.ACTION_UP) {
@@ -482,15 +503,33 @@ public class NetflixRemoteService extends AccessibilityService {
             return false;
         }
 
-        // Menu key: Long-press -> TV Search; Short-press -> Subtitle / Mode toggle
-        if (keyCode == KeyEvent.KEYCODE_MENU) {
-            if (action == KeyEvent.ACTION_DOWN) {
-                menuLongHandled = false;
+        // Hot-reload custom remote keybindings across processes via O(1) mtime check
+        syncRemoteKeyPrefs();
+
+        // Dedicated Search shortcut key (optional user-configured single-press key)
+        if (searchKeyCode > 0 && keyCode == searchKeyCode) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                heldDpadKey = 0;
+                nativeDpadHeld = false;
                 handler.removeCallbacks(menuLongPressTask);
-                handler.postDelayed(menuLongPressTask, 550L);
+                handler.removeCallbacks(cursorMoveTicker);
+                handler.removeCallbacks(nativeHoldSyncTicker);
+                openCompanionSearch();
+            }
+            return true;
+        }
+
+        // Configurable Action key (default MENU): Long-press -> TV Search; Short-press -> Subtitle / Mode toggle
+        if (keyCode == actionKeyCode) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0) {
+                    menuLongHandled = false;
+                    handler.removeCallbacks(menuLongPressTask);
+                    handler.postDelayed(menuLongPressTask, 550L);
+                }
             } else if (action == KeyEvent.ACTION_UP) {
                 handler.removeCallbacks(menuLongPressTask);
-                if (!menuLongHandled) {
+                if (!menuLongHandled && !event.isCanceled()) {
                     handleShortMenuPress();
                 }
             }
@@ -650,6 +689,8 @@ public class NetflixRemoteService extends AccessibilityService {
     public void onInterrupt() {
         heldDpadKey = 0;
         nativeDpadHeld = false;
+        suppressedBarRescueKey = 0;
+        handler.removeCallbacks(menuLongPressTask);
         handler.removeCallbacks(cursorMoveTicker);
         handler.removeCallbacks(nativeHoldSyncTicker);
     }
@@ -1479,6 +1520,44 @@ public class NetflixRemoteService extends AccessibilityService {
         handler.postDelayed(hideHudTask, 3700L);
         if (overlayView != null) {
             overlayView.invalidate();
+        }
+    }
+
+    private void syncRemoteKeyPrefs() {
+        File f = VpnConfigManager.getPrefsFile(this);
+        long ino = -1L;
+        long mtime = -1L;
+        long size = -1L;
+        try {
+            StructStat st = Os.stat(f.getAbsolutePath());
+            ino = st.st_ino;
+            mtime = st.st_mtime;
+            size = st.st_size;
+        } catch (Throwable ignored) {
+            if (!f.exists()) {
+                return;
+            }
+            mtime = f.lastModified();
+            size = f.length();
+        }
+        // O(1) stat(2) fast path: atomic renameTo() in saveProps() guarantees a new inode on every write
+        if (ino == lastPrefsInode && mtime == lastPrefsMtime && size == lastPrefsSize) {
+            return;
+        }
+        lastPrefsInode = ino;
+        lastPrefsMtime = mtime;
+        lastPrefsSize = size;
+
+        Properties p = VpnConfigManager.loadProps(f);
+        long ver = 0L;
+        try {
+            ver = Long.parseLong(p.getProperty("prefs_ver", "0"));
+        } catch (NumberFormatException ignored) {
+        }
+        if (ver != lastPrefsVersion) {
+            lastPrefsVersion = ver;
+            actionKeyCode = VpnConfigManager.extractRemoteActionKey(p);
+            searchKeyCode = VpnConfigManager.extractRemoteSearchKey(p);
         }
     }
 

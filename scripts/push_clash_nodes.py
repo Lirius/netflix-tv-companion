@@ -255,42 +255,57 @@ def main() -> int:
             run_adb(adb_bin, "", "connect", args.device)
 
         remote_tmp = "/data/local/tmp/_z7x_import.yaml"
+        import hashlib, time
+
+        expected_sha = hashlib.sha256(local_tmp.read_bytes()).hexdigest()
         push_res = run_adb(adb_bin, args.device, "push", str(local_tmp), remote_tmp)
         if push_res.returncode != 0:
             print(f"ERROR: adb push failed: {push_res.stderr}", file=sys.stderr)
             return 2
 
-        run_adb(adb_bin, args.device, "shell", f"chmod 644 {remote_tmp}")
-        cp_res = run_adb(
-            adb_bin,
-            args.device,
-            "shell",
-            f"run-as com.z7x.netflixcompanion mkdir -p files/vpn && "
-            f"run-as com.z7x.netflixcompanion cp {remote_tmp} files/vpn/mihomo.yaml && "
-            f"run-as com.z7x.netflixcompanion chmod 600 files/vpn/mihomo.yaml",
-        )
-        if cp_res.returncode != 0:
-            # Release / non-debuggable builds without run-as import via MainActivity / BootReceiver
-            run_adb(
+        try:
+            # Set world-readable permissions & refresh device-side mtime so intentional re-pushes
+            # of an earlier config always produce a fresh import stamp inside VpnConfigManager.
+            prep_res = run_adb(adb_bin, args.device, "shell", f"chmod 644 {remote_tmp} && touch {remote_tmp}")
+            if prep_res.returncode != 0:
+                print(f"ERROR: Failed preparing staging file on device: {prep_res.stderr}", file=sys.stderr)
+                return 3
+
+            # Clear Z7xVpnCfg log buffer so we can confirm receipt of THIS exact import
+            run_adb(adb_bin, args.device, "logcat", "-c")
+
+            # Unified import flow for BOTH Debug and Release builds: let MainActivity / VpnConfigManager
+            # handle cross-process locking, LKG backup, generation tracking, and local controller secret injection.
+            start_res = run_adb(
                 adb_bin,
                 args.device,
                 "shell",
-                "am start -n com.z7x.netflixcompanion/.MainActivity --ez reload_vpn true",
+                "am start -W -n com.z7x.netflixcompanion/.MainActivity --ez reload_vpn true",
             )
-            import time
-            time.sleep(2.5)
-        else:
-            run_adb(
-                adb_bin,
-                args.device,
-                "shell",
-                "settings delete secure always_on_vpn_app; "
-                "settings put secure always_on_vpn_app com.z7x.netflixcompanion; "
-                "settings put secure always_on_vpn_lockdown 0",
-            )
-        run_adb(adb_bin, args.device, "shell", f"rm -f {remote_tmp}")
-        print(f"SUCCESS: Imported {count} streaming proxy nodes to {args.device} and cleaned temp staging.")
-        return 0
+            if start_res.returncode != 0:
+                print(f"ERROR: Failed to trigger companion import: {start_res.stderr}", file=sys.stderr)
+                return 4
+
+            # Poll logcat up to 10s for explicit ADB_IMPORT_OK receipt matching this SHA-256
+            confirmed = False
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                log_res = run_adb(adb_bin, args.device, "logcat", "-d", "-s", "Z7xVpnCfg:I")
+                if log_res.returncode == 0 and "ADB_IMPORT_OK" in log_res.stdout and expected_sha in log_res.stdout:
+                    confirmed = True
+                    break
+                time.sleep(0.5)
+
+            if not confirmed:
+                print("ERROR: Timed out waiting for TV app to confirm node import (check device screen or logcat).", file=sys.stderr)
+                return 5
+
+            print(f"SUCCESS: Confirmed import of {count} streaming proxy nodes to {args.device}.")
+            return 0
+        finally:
+            rm_res = run_adb(adb_bin, args.device, "shell", f"rm -f {remote_tmp}")
+            if rm_res.returncode != 0:
+                print(f"WARNING: Could not remove temp staging file {remote_tmp}: {rm_res.stderr}", file=sys.stderr)
 
 
 if __name__ == "__main__":

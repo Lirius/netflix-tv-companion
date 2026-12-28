@@ -3,9 +3,10 @@ package com.z7x.netflixcompanion;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.SearchManager;
-import android.content.ComponentName;
-import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -19,18 +20,28 @@ import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.GridLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 
 public class MainActivity extends Activity {
     public static final String EXTRA_OPEN_SEARCH = "open_search";
@@ -42,11 +53,17 @@ public class MainActivity extends Activity {
     private TextView tvVpnBadge;
     private TextView tvMetrics;
     private TextView tvGuardStatus;
-    private Button btnToggleYoutube;
-    private Button btnToggleSkipIntro;
+    private Button btnAllowedApps;
+    private Button btnRemoteKeys;
     private Button btnOpenNetflix;
 
     private boolean pendingLaunchNetflixAfterVpn = false;
+    private LanConfigServer activeLanServer;
+    private AlertDialog activeQrDialog;
+    private String cachedDesiredAllowedSig = null;
+    private String cachedInstalledAllowedSig = "";
+    private int cachedInstalledAllowedCount = 0;
+    private long lastShownRollbackTs = 0L;
 
     private static final String[][] FEATURED_SHOWS = new String[][]{
             {"怪奇物语 Stranger Things", "80057281"},
@@ -95,6 +112,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Force fresh PackageManager check on resume in case user installed/uninstalled an app
+        cachedDesiredAllowedSig = null;
         if (VpnConfigManager.importFromTempIfPresent(this)) {
             Toast.makeText(this, "✅ 已自动导入最新代理节点配置", Toast.LENGTH_SHORT).show();
             ensureVpnRunning(true);
@@ -120,7 +139,32 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         handler.removeCallbacks(statusRefreshTask);
+        dismissQrDialogAndStopServer();
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        dismissQrDialogAndStopServer();
+        super.onDestroy();
+    }
+
+    private void dismissQrDialogAndStopServer() {
+        if (activeQrDialog != null && activeQrDialog.isShowing()) {
+            try {
+                activeQrDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        activeQrDialog = null;
+        stopLanServer();
+    }
+
+    private void stopLanServer() {
+        if (activeLanServer != null) {
+            activeLanServer.stop();
+            activeLanServer = null;
+        }
     }
 
     private void handleIncomingIntent(Intent intent) {
@@ -254,7 +298,7 @@ public class MainActivity extends Activity {
 
         // 5. Secondary Settings & Guard Controls Row
         TextView setHeader = new TextView(this);
-        setHeader.setText("⚙️ 遥控器说明：选片时方向键移动黄色焦点框/OK点击；播放时 OK暂停/播放 · 左右快进退 · 上/下切上集/下集 · 短按菜单换字幕 · 长按菜单搜片");
+        setHeader.setText("⚙️ 通用配置（无需电脑可扫码导入节点；支持勾选多应用分流与自定义遥控器功能键）");
         setHeader.setTextColor(Color.parseColor("#8D95A6"));
         setHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
@@ -268,20 +312,17 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         srLp.topMargin = dp(10);
 
-        btnToggleSkipIntro = createTvButton("🖱️ 零卡顿纯手势模式: 已启用", "#1A1E29", false);
-        btnToggleSkipIntro.setOnClickListener(v ->
-                Toast.makeText(this, "已禁用节点树轮询，纯硬件手势渲染 0 内存开销", Toast.LENGTH_SHORT).show());
-        settingsRow.addView(btnToggleSkipIntro, rowWeightParams(0));
+        Button btnQrImport = createTvButton("📱 手机扫码传节点", "#1F3A5F", false);
+        btnQrImport.setOnClickListener(v -> showLanQrImportDialog());
+        settingsRow.addView(btnQrImport, rowWeightParams(0));
 
-        btnToggleYoutube = createTvButton("", "#1A1E29", false);
-        btnToggleYoutube.setOnClickListener(v -> {
-            boolean next = !VpnConfigManager.isIncludeYoutube(this);
-            VpnConfigManager.setIncludeYoutube(this, next);
-            ensureVpnRunning(true);
-            refreshStatusUi();
-            Toast.makeText(this, next ? "已将 YouTube 加入专属隧道并热重载" : "已改为仅代理 Netflix", Toast.LENGTH_SHORT).show();
-        });
-        settingsRow.addView(btnToggleYoutube, rowWeightParams(dp(12)));
+        btnAllowedApps = createTvButton("📺 分应用代理白名单", "#1A1E29", false);
+        btnAllowedApps.setOnClickListener(v -> showAllowedAppsDialog());
+        settingsRow.addView(btnAllowedApps, rowWeightParams(dp(10)));
+
+        btnRemoteKeys = createTvButton("🎮 自定义遥控快捷键", "#1A1E29", false);
+        btnRemoteKeys.setOnClickListener(v -> showRemoteKeyConfigDialog());
+        settingsRow.addView(btnRemoteKeys, rowWeightParams(dp(10)));
 
         Button btnRestartVpn = createTvButton("🔄 重载 VPN 隧道", "#1A1E29", false);
         btnRestartVpn.setOnClickListener(v -> {
@@ -289,11 +330,11 @@ public class MainActivity extends Activity {
             ensureVpnRunning(true);
             Toast.makeText(this, "正在重新加载极简分应用隧道...", Toast.LENGTH_SHORT).show();
         });
-        settingsRow.addView(btnRestartVpn, rowWeightParams(dp(12)));
+        settingsRow.addView(btnRestartVpn, rowWeightParams(dp(10)));
 
-        Button btnAccSetting = createTvButton("🎮 检查无障碍权限", "#1A1E29", false);
+        Button btnAccSetting = createTvButton("🛠️ 无障碍权限", "#1A1E29", false);
         btnAccSetting.setOnClickListener(v -> openAccessibilitySettings());
-        settingsRow.addView(btnAccSetting, rowWeightParams(dp(12)));
+        settingsRow.addView(btnAccSetting, rowWeightParams(dp(10)));
 
         root.addView(settingsRow, srLp);
         scroll.addView(root);
@@ -380,25 +421,55 @@ public class MainActivity extends Activity {
 
         String rssStr = rssKb > 0 ? String.format(Locale.US, "%.1f MB", rssKb / 1024.0) : "--";
         String nodeDisplay = activeNode.isEmpty() ? "⚡ 自动优选" : activeNode;
-        String scope = VpnConfigManager.isIncludeYoutube(this) ? "仅代理 Netflix + YouTube" : "仅代理 Netflix (内核直连其余全部应用)";
+        Properties prefs = VpnConfigManager.loadProps(VpnConfigManager.getPrefsFile(this));
+        Set<String> allowedApps = VpnConfigManager.extractAllowedApps(this, prefs);
+        String rawAllowedSig = VpnConfigManager.formatAllowedAppsSignature(allowedApps);
+        if (!rawAllowedSig.equals(cachedDesiredAllowedSig)) {
+            Set<String> installedSet = filterInstalledApps(allowedApps);
+            cachedInstalledAllowedCount = installedSet.size();
+            cachedInstalledAllowedSig = VpnConfigManager.formatAllowedAppsSignature(installedSet);
+            cachedDesiredAllowedSig = rawAllowedSig;
+        }
+        int installedAllowedCount = cachedInstalledAllowedCount;
+        int appliedAllowedCount = (int) parseLong(st.getProperty("applied_allowed_count", "0"));
+        String appliedAllowedSig = st.getProperty("applied_allowed_sig", "");
+
+        String whitelistStatus;
+        if (running && appliedAllowedCount > 0 && cachedInstalledAllowedSig.equals(appliedAllowedSig)) {
+            whitelistStatus = "已生效 " + appliedAllowedCount + " 个应用（其余直连）";
+        } else if (running) {
+            whitelistStatus = "已选 " + installedAllowedCount + " 个（当前生效 " + appliedAllowedCount + " 个，重载后同步）";
+        } else {
+            whitelistStatus = "已选 " + installedAllowedCount + " 个（隧道未运行）";
+        }
+
+        long rollbackTs = parseLong(st.getProperty("rollback_ts", "0"));
+        if (rollbackTs > lastShownRollbackTs && System.currentTimeMillis() - rollbackTs < 60_000L) {
+            lastShownRollbackTs = rollbackTs;
+            String rollbackMsg = st.getProperty("rollback_notice", "").trim();
+            if (!rollbackMsg.isEmpty()) {
+                Toast.makeText(this, "⚠️ " + rollbackMsg, Toast.LENGTH_LONG).show();
+            }
+        }
+        String actionKeyLabel = VpnConfigManager.formatKeyCodeLabel(VpnConfigManager.extractRemoteActionKey(prefs));
 
         tvMetrics.setText("当前节点: " + nodeDisplay
                 + "    |    VPN 内存占用: " + rssStr
                 + "    |    累计流量: ↓ " + formatBytes(rxBytes) + "  ↑ " + formatBytes(txBytes)
-                + "\n分流范围: " + scope);
+                + "\n分流白名单: " + whitelistStatus + "    |    遥控功能键: " + actionKeyLabel);
 
         boolean accEnabled = isAccessibilityServiceEnabled();
         String alwaysOnApp = Settings.Secure.getString(getContentResolver(), "always_on_vpn_app");
         boolean alwaysOn = getPackageName().equals(alwaysOnApp);
 
         tvGuardStatus.setText(
-                (alwaysOn ? "🛡️ 系统 Always-On 免死监护: 已激活" : "⚠️ 系统 Always-On 免死监护: 待通过 ADB 激活")
+                (alwaysOn ? "🛡️ 系统 Always-On 免死监护: 已激活" : "⚠️ 系统 Always-On 免死监护: 待开启或通过 ADB 激活")
                         + "    |    "
-                        + (accEnabled ? "🎮 遥控器无障碍外骨骼: 已激活" : "⚠️ 遥控器无障碍外骨骼: 未开启（请点下方检查权限）")
+                        + (accEnabled ? "🎮 遥控器无障碍外骨骼: 已激活" : "⚠️ 遥控器无障碍外骨骼: 未开启（请点下方无障碍权限）")
         );
 
-        btnToggleYoutube.setText(VpnConfigManager.isIncludeYoutube(this)
-                ? "📺 同时加速 YouTube: 开启" : "📺 同时加速 YouTube: 关闭");
+        btnAllowedApps.setText("📺 分应用白名单 (" + installedAllowedCount + ")");
+        btnRemoteKeys.setText("🎮 遥控键: " + actionKeyLabel.split(" ")[0]);
     }
 
     private void ensureVpnRunning(boolean forceReload) {
@@ -721,14 +792,23 @@ public class MainActivity extends Activity {
         Toast.makeText(this, "正在读取节点与延迟...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
-                if (!MihomoApiClient.isControllerAlive()) {
-                    runOnUiThread(() -> Toast.makeText(this, "请先启动 VPN 隧道后再切换节点", Toast.LENGTH_SHORT).show());
+                if (!MihomoApiClient.isControllerAlive(MainActivity.this)) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Toast.makeText(this, "请先启动 VPN 隧道后再切换节点", Toast.LENGTH_SHORT).show();
+                    });
                     return;
                 }
-                final MihomoApiClient.ProxyGroupInfo info = MihomoApiClient.fetchProxyGroup();
-                runOnUiThread(() -> renderNodeDialog(info));
+                final MihomoApiClient.ProxyGroupInfo info = MihomoApiClient.fetchProxyGroup(MainActivity.this);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    renderNodeDialog(info);
+                });
             } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "读取节点失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(this, "读取节点失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
             }
         }).start();
     }
@@ -759,10 +839,11 @@ public class MainActivity extends Activity {
         btnSpeedTest.setOnClickListener(v -> {
             btnSpeedTest.setText("⏳ 测速中，请稍候 3 秒...");
             new Thread(() -> {
-                MihomoApiClient.triggerGroupDelayTest();
+                MihomoApiClient.triggerGroupDelayTest(MainActivity.this);
                 try {
-                    final MihomoApiClient.ProxyGroupInfo refreshed = MihomoApiClient.fetchProxyGroup();
+                    final MihomoApiClient.ProxyGroupInfo refreshed = MihomoApiClient.fetchProxyGroup(MainActivity.this);
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         dialog.dismiss();
                         renderNodeDialog(refreshed);
                     });
@@ -787,9 +868,10 @@ public class MainActivity extends Activity {
             ilp.topMargin = dp(6);
             item.setOnClickListener(v -> {
                 new Thread(() -> {
-                    boolean ok = MihomoApiClient.selectNode(nodeName);
+                    boolean ok = MihomoApiClient.selectNode(MainActivity.this, nodeName);
                     VpnConfigManager.setSelectedNode(MainActivity.this, nodeName);
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         dialog.dismiss();
                         refreshStatusUi();
                         Toast.makeText(MainActivity.this,
@@ -806,6 +888,533 @@ public class MainActivity extends Activity {
             dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.78f),
                     (int) (getResources().getDisplayMetrics().heightPixels * 0.82f));
         }
+    }
+
+    // =========================================================================
+    // P2-A: Zero-ADB LAN Phone QR / Web Clash Config Importer Dialog
+    // =========================================================================
+
+    private void showLanQrImportDialog() {
+        dismissQrDialogAndStopServer();
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.HORIZONTAL);
+        container.setGravity(Gravity.CENTER_VERTICAL);
+        container.setPadding(dp(28), dp(24), dp(28), dp(24));
+        container.setBackgroundColor(Color.parseColor("#161922"));
+
+        ImageView qrView = new ImageView(this);
+        qrView.setBackgroundColor(Color.WHITE);
+        qrView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(dp(250), dp(250));
+        container.addView(qrView, qrLp);
+
+        LinearLayout infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        infoLp.leftMargin = dp(24);
+
+        TextView title = new TextView(this);
+        title.setText("📱 手机扫码导入 Clash 节点（无需电脑 ADB）");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        infoCol.addView(title);
+
+        TextView guide = new TextView(this);
+        guide.setText("1. 请在可信家庭 Wi-Fi 局域网内使用，确保手机与电视同网段\n"
+                + "2. 用手机相机 / 微信扫描左侧二维码，或直接在手机浏览器输入下方地址\n"
+                + "3. 粘贴 Clash/Mihomo 专用订阅链接或上传 .yaml 文件（自动预校验，失败保留原配置）\n"
+                + "4. 一次性令牌在成功导入、关闭弹窗或切换后台后立即作废");
+        guide.setTextColor(Color.parseColor("#B8C0D0"));
+        guide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gLp.topMargin = dp(10);
+        infoCol.addView(guide, gLp);
+
+        final TextView tvUrl = new TextView(this);
+        tvUrl.setText("正在启动局域网临时服务...");
+        tvUrl.setTextColor(Color.parseColor("#FACC15"));
+        tvUrl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tvUrl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvUrl.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable urlBg = new GradientDrawable();
+        urlBg.setColor(Color.parseColor("#0D0F14"));
+        urlBg.setCornerRadius(dp(8));
+        urlBg.setStroke(dp(1), Color.parseColor("#3B4254"));
+        tvUrl.setBackground(urlBg);
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        uLp.topMargin = dp(12);
+        infoCol.addView(tvUrl, uLp);
+
+        final TextView tvStatus = new TextView(this);
+        tvStatus.setText("⏳ 等待手机推送配置...");
+        tvStatus.setTextColor(Color.parseColor("#86EFAC"));
+        tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(10);
+        infoCol.addView(tvStatus, stLp);
+
+        final AlertDialog dialog = builder.setView(container).create();
+        activeQrDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (activeQrDialog == dialog) {
+                activeQrDialog = null;
+            }
+            stopLanServer();
+        });
+
+        Button btnClose = createTvButton("关闭弹窗", "#252B3B", false);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(14);
+        btnClose.setOnClickListener(v -> dialog.dismiss());
+        infoCol.addView(btnClose, cLp);
+
+        container.addView(infoCol, infoLp);
+
+        activeLanServer = new LanConfigServer(this, new LanConfigServer.ImportListener() {
+            @Override
+            public void onConfigImported(int nodeCount) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    tvStatus.setText("✅ 预校验通过！已导入 " + nodeCount + " 个节点，正在热重载隧道...");
+                    Toast.makeText(MainActivity.this, "✅ 手机导入成功：" + nodeCount + " 个节点", Toast.LENGTH_LONG).show();
+                    ensureVpnRunning(true);
+                    refreshStatusUi();
+                    handler.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed() && dialog.isShowing()) {
+                            dialog.dismiss();
+                        }
+                    }, 900L);
+                });
+            }
+
+            @Override
+            public void onImportError(String errorMessage) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    tvStatus.setText("❌ 导入失败: " + errorMessage);
+                });
+            }
+        });
+
+        try {
+            String url = activeLanServer.start();
+            tvUrl.setText(url);
+            Bitmap bmp = QrCodeGenerator.encodeToBitmap(url, 360);
+            qrView.setImageBitmap(bmp);
+        } catch (Exception e) {
+            qrView.setVisibility(View.GONE);
+            tvUrl.setText("局域网服务未启动");
+            tvStatus.setText("❌ " + (e.getMessage() != null ? e.getMessage() : "请先连接 Wi-Fi 后重试"));
+            stopLanServer();
+        }
+
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.86f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    // =========================================================================
+    // P2-B: Visual Per-App Proxy Whitelist Selector
+    // =========================================================================
+
+    private static final class AppItem {
+        final String packageName;
+        final String label;
+        final boolean curated;
+        boolean selected;
+
+        AppItem(String packageName, String label, boolean curated, boolean selected) {
+            this.packageName = packageName;
+            this.label = label;
+            this.curated = curated;
+            this.selected = selected;
+        }
+    }
+
+    private void showAllowedAppsDialog() {
+        Toast.makeText(this, "正在扫描已安装应用...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            PackageManager pm = getPackageManager();
+            String selfPkg = getPackageName();
+            Set<String> currentAllowed = VpnConfigManager.getAllowedApps(MainActivity.this);
+            List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+            List<AppItem> items = new ArrayList<>();
+
+            for (ApplicationInfo ai : installed) {
+                if (ai.packageName == null || ai.packageName.equals(selfPkg)) {
+                    continue;
+                }
+                boolean isCurated = VpnConfigManager.CURATED_STREAMING_PKGS.contains(ai.packageName);
+                boolean isSystem = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                        && (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                boolean isSelected = currentAllowed.contains(ai.packageName);
+                // Show curated streaming apps, already-selected apps, and user-installed apps
+                if (!isCurated && !isSelected && isSystem) {
+                    continue;
+                }
+                CharSequence labelCs = pm.getApplicationLabel(ai);
+                String label = labelCs != null ? labelCs.toString().trim() : ai.packageName;
+                if (label.isEmpty()) {
+                    label = ai.packageName;
+                }
+                items.add(new AppItem(ai.packageName, label, isCurated, isSelected));
+            }
+
+            Collections.sort(items, (a, b) -> {
+                if (a.selected != b.selected) return a.selected ? -1 : 1;
+                if (a.curated != b.curated) return a.curated ? -1 : 1;
+                return a.label.compareToIgnoreCase(b.label);
+            });
+
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                renderAllowedAppsDialog(items);
+            });
+        }).start();
+    }
+
+    private void renderAllowedAppsDialog(final List<AppItem> items) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        LinearLayout wrapper = new LinearLayout(this);
+        wrapper.setOrientation(LinearLayout.VERTICAL);
+        wrapper.setPadding(dp(24), dp(18), dp(24), dp(18));
+        wrapper.setBackgroundColor(Color.parseColor("#161922"));
+
+        TextView header = new TextView(this);
+        header.setText("📺 分应用代理白名单（仅勾选的应用走隧道，其余国内应用 100% 直连）");
+        header.setTextColor(Color.WHITE);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        wrapper.addView(header);
+
+        final AlertDialog dialog = builder.setView(wrapper).create();
+
+        LinearLayout topActions = new LinearLayout(this);
+        topActions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams taLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        taLp.topMargin = dp(12);
+        taLp.bottomMargin = dp(8);
+
+        Button btnSave = createTvButton("💾 保存并热重载 VPN 隧道", "#E50914", false);
+        btnSave.setOnClickListener(v -> {
+            Set<String> chosen = new LinkedHashSet<>();
+            for (AppItem it : items) {
+                if (it.selected) {
+                    chosen.add(it.packageName);
+                }
+            }
+            if (chosen.isEmpty()) {
+                Toast.makeText(this, "请至少保留一个需要加速的应用（如 Netflix）", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            VpnConfigManager.setAllowedApps(this, chosen);
+            dialog.dismiss();
+            if (VpnConfigManager.hasMihomoConfig(this)) {
+                ensureVpnRunning(true);
+                Toast.makeText(this, "已保存代理白名单（" + chosen.size() + " 个应用），正在应用到隧道...", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "已保存代理白名单（" + chosen.size() + " 个应用），导入节点并启动后生效", Toast.LENGTH_LONG).show();
+            }
+            refreshStatusUi();
+        });
+        topActions.addView(btnSave, rowWeightParams(0));
+
+        Button btnCancel = createTvButton("取消", "#252B3B", false);
+        btnCancel.setOnClickListener(v -> dialog.dismiss());
+        topActions.addView(btnCancel, rowWeightParams(dp(12)));
+        wrapper.addView(topActions, taLp);
+
+        // Use ListView with native view recycling so all installed user apps remain reachable with minimal RAM
+        ListView listView = new ListView(this);
+        listView.setDivider(null);
+        listView.setDividerHeight(dp(6));
+        listView.setItemsCanFocus(false);
+        listView.setDrawSelectorOnTop(true);
+
+        GradientDrawable selectorDrawable = new GradientDrawable();
+        selectorDrawable.setCornerRadius(dp(10));
+        selectorDrawable.setColor(Color.parseColor("#22FFD600"));
+        selectorDrawable.setStroke(dp(3), Color.parseColor("#FFD600"));
+        listView.setSelector(selectorDrawable);
+
+        final BaseAdapter adapter = new BaseAdapter() {
+            @Override
+            public int getCount() {
+                return items.size();
+            }
+
+            @Override
+            public AppItem getItem(int position) {
+                return items.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView row;
+                if (convertView instanceof TextView) {
+                    row = (TextView) convertView;
+                } else {
+                    row = new TextView(MainActivity.this);
+                    row.setTextColor(Color.WHITE);
+                    row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    row.setTypeface(Typeface.DEFAULT_BOLD);
+                    row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                    row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                }
+                AppItem item = items.get(position);
+                String tag = item.curated ? " [推荐流媒体]" : "";
+                row.setText((item.selected ? "✅ " : "⬜ ") + item.label + tag + "    (" + item.packageName + ")");
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(dp(10));
+                bg.setColor(Color.parseColor(item.selected ? "#143D2B" : "#222736"));
+                bg.setStroke(dp(1), Color.parseColor("#323B4D"));
+                row.setBackground(bg);
+                return row;
+            }
+        };
+        listView.setAdapter(adapter);
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            AppItem item = items.get(position);
+            item.selected = !item.selected;
+            adapter.notifyDataSetChanged();
+        });
+
+        LinearLayout.LayoutParams lvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        wrapper.addView(listView, lvLp);
+
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.82f),
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.84f));
+        }
+    }
+
+    // =========================================================================
+    // P3: Customizable TV Remote Keybindings Dialog + Interactive Key Capture
+    // =========================================================================
+
+    private void showRemoteKeyConfigDialog() {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(Color.parseColor("#161922"));
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(20), dp(24), dp(20));
+
+        TextView header = new TextView(this);
+        header.setText("🎮 自定义遥控器快捷键（适配小米/当贝/TCL 等劫持菜单键的机型）");
+        header.setTextColor(Color.WHITE);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(header);
+
+        TextView desc = new TextView(this);
+        desc.setText("• 「功能键」：播放时短按换字幕、选片时短按切自由飞鼠、长按呼出搜片（默认 MENU 菜单键）\n"
+                + "• 「独立搜片键」（可选）：绑定后按 1 下直接呼出搜片键盘\n"
+                + "• 为防误操作锁死遥控器，方向键、OK、返回、主页、音量键和电源键受系统保护不可改绑");
+        desc.setTextColor(Color.parseColor("#9BA3B5"));
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dLp.topMargin = dp(8);
+        box.addView(desc, dLp);
+
+        final TextView tvCurrent = new TextView(this);
+        tvCurrent.setTextColor(Color.parseColor("#FACC15"));
+        tvCurrent.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tvCurrent.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams curLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        curLp.topMargin = dp(12);
+        curLp.bottomMargin = dp(10);
+        box.addView(tvCurrent, curLp);
+
+        final Runnable updateCurrentLabel = () -> {
+            String actLbl = VpnConfigManager.formatKeyCodeLabel(VpnConfigManager.getRemoteActionKey(this));
+            String schLbl = VpnConfigManager.formatKeyCodeLabel(VpnConfigManager.getRemoteSearchKey(this));
+            tvCurrent.setText("当前功能键: " + actLbl + "    |    独立搜片键: " + schLbl);
+            refreshStatusUi();
+        };
+        updateCurrentLabel.run();
+
+        final AlertDialog dialog = builder.setView(sv).create();
+
+        // Live hardware key capture row
+        LinearLayout captureRow = new LinearLayout(this);
+        captureRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button btnCaptureAction = createTvButton("🎤 按键录入：修改「功能键」", "#E50914", false);
+        btnCaptureAction.setOnClickListener(v -> showKeyCaptureModal(true, updateCurrentLabel));
+        captureRow.addView(btnCaptureAction, rowWeightParams(0));
+
+        Button btnCaptureSearch = createTvButton("🎤 按键录入：修改「独立搜片键」", "#1F3A5F", false);
+        btnCaptureSearch.setOnClickListener(v -> showKeyCaptureModal(false, updateCurrentLabel));
+        captureRow.addView(btnCaptureSearch, rowWeightParams(dp(10)));
+
+        Button btnReset = createTvButton("↺ 恢复默认（菜单键）", "#252B3B", false);
+        btnReset.setOnClickListener(v -> {
+            VpnConfigManager.resetRemoteKeys(this);
+            updateCurrentLabel.run();
+            Toast.makeText(this, "已恢复默认按键映射（菜单键 MENU）", Toast.LENGTH_SHORT).show();
+        });
+        captureRow.addView(btnReset, rowWeightParams(dp(10)));
+
+        box.addView(captureRow);
+
+        // Safe preset grid for quick 1-click selection of Action Key
+        TextView presetTitle = new TextView(this);
+        presetTitle.setText("⚡ 常用电视遥控器功能键预设（点击直接切换「功能键」）：");
+        presetTitle.setTextColor(Color.parseColor("#B8C0D0"));
+        presetTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ptLp.topMargin = dp(14);
+        ptLp.bottomMargin = dp(6);
+        box.addView(presetTitle, ptLp);
+
+        int[] presets = new int[]{
+                KeyEvent.KEYCODE_MENU,
+                KeyEvent.KEYCODE_INFO,
+                KeyEvent.KEYCODE_GUIDE,
+                KeyEvent.KEYCODE_CAPTIONS,
+                KeyEvent.KEYCODE_PROG_RED,
+                KeyEvent.KEYCODE_BOOKMARK
+        };
+        GridLayout presetGrid = new GridLayout(this);
+        presetGrid.setColumnCount(3);
+        for (final int code : presets) {
+            Button pb = createTvButton(VpnConfigManager.formatKeyCodeLabel(code), "#222736", false);
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.width = 0;
+            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            pb.setOnClickListener(v -> {
+                VpnConfigManager.setRemoteActionKey(this, code);
+                updateCurrentLabel.run();
+                Toast.makeText(this, "✅ 功能键已切换为 " + VpnConfigManager.formatKeyCodeLabel(code), Toast.LENGTH_SHORT).show();
+            });
+            presetGrid.addView(pb, glp);
+        }
+        box.addView(presetGrid);
+
+        LinearLayout bottomRow = new LinearLayout(this);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brLp.topMargin = dp(14);
+
+        Button btnClearSearch = createTvButton("清除独立搜片键", "#252B3B", false);
+        btnClearSearch.setOnClickListener(v -> {
+            VpnConfigManager.setRemoteSearchKey(this, 0);
+            updateCurrentLabel.run();
+            Toast.makeText(this, "已清除独立搜片键（恢复长按功能键搜片）", Toast.LENGTH_SHORT).show();
+        });
+        bottomRow.addView(btnClearSearch, rowWeightParams(0));
+
+        Button btnDone = createTvButton("完成", "#252B3B", false);
+        btnDone.setOnClickListener(v -> dialog.dismiss());
+        bottomRow.addView(btnDone, rowWeightParams(dp(12)));
+        box.addView(bottomRow, brLp);
+
+        sv.addView(box);
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.84f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void showKeyCaptureModal(final boolean forActionKey, final Runnable onUpdated) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(28), dp(24), dp(28), dp(24));
+        box.setBackgroundColor(Color.parseColor("#1B2030"));
+
+        TextView title = new TextView(this);
+        title.setText(forActionKey ? "🎤 请直接按一下遥控器上想绑定的「功能键」..." : "🎤 请直接按一下遥控器上想绑定的「独立搜片键」...");
+        title.setTextColor(Color.parseColor("#FFD600"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+
+        TextView hint = new TextView(this);
+        hint.setText("按【返回键】取消录入（方向键、OK、主页、音量与电源键不可绑定）");
+        hint.setTextColor(Color.parseColor("#B8C0D0"));
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.topMargin = dp(12);
+        box.addView(hint, hLp);
+
+        final AlertDialog captureDialog = builder.setView(box).create();
+        captureDialog.setOnKeyListener((d, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return false;
+            }
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                captureDialog.dismiss();
+                return true;
+            }
+            if (VpnConfigManager.isProtectedKeyCode(keyCode)) {
+                Toast.makeText(MainActivity.this,
+                        "⚠️ " + VpnConfigManager.formatKeyCodeLabel(keyCode) + " 为系统核心键，请改按其他闲置键",
+                        Toast.LENGTH_SHORT).show();
+                return true;
+            }
+            boolean ok = forActionKey
+                    ? VpnConfigManager.setRemoteActionKey(MainActivity.this, keyCode)
+                    : VpnConfigManager.setRemoteSearchKey(MainActivity.this, keyCode);
+            if (ok) {
+                Toast.makeText(MainActivity.this,
+                        "✅ 已绑定为：" + VpnConfigManager.formatKeyCodeLabel(keyCode),
+                        Toast.LENGTH_SHORT).show();
+                if (onUpdated != null) {
+                    onUpdated.run();
+                }
+                captureDialog.dismiss();
+            } else {
+                Toast.makeText(MainActivity.this,
+                        "⚠️ 该按键与当前「功能键」冲突，请改按其他闲置键",
+                        Toast.LENGTH_SHORT).show();
+            }
+            return true;
+        });
+        captureDialog.show();
+    }
+
+    private Set<String> filterInstalledApps(Set<String> pkgs) {
+        Set<String> installed = new LinkedHashSet<>();
+        if (pkgs == null || pkgs.isEmpty()) {
+            return installed;
+        }
+        PackageManager pm = getPackageManager();
+        for (String pkg : pkgs) {
+            try {
+                pm.getPackageInfo(pkg, 0);
+                installed.add(pkg);
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
+        }
+        return installed;
     }
 
     private boolean isAccessibilityServiceEnabled() {

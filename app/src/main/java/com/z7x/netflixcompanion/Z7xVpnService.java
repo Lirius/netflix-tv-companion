@@ -26,8 +26,10 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,6 +52,10 @@ public class Z7xVpnService extends VpnService {
     private volatile boolean active = false;
     private volatile boolean sleepingInStr = false;
     private volatile long lastWakeFlushAt = 0L;
+    private volatile int appliedAllowedCount = 0;
+    private volatile String appliedAllowedSig = "";
+    private volatile String lastRollbackNotice = "";
+    private volatile long lastRollbackTs = 0L;
     private ParcelFileDescriptor tunPfd;
     private Process mihomoProcess;
     private int mihomoPid = -1;
@@ -204,8 +210,8 @@ public class Z7xVpnService extends VpnService {
                 return;
             }
             Log.i(TAG, "STR wake (" + reason + "): flushing stale overnight sockets & refreshing best node");
-            MihomoApiClient.closeAllConnections();
-            MihomoApiClient.triggerGroupDelayTest();
+            MihomoApiClient.closeAllConnections(Z7xVpnService.this);
+            MihomoApiClient.triggerGroupDelayTest(Z7xVpnService.this);
             writeStatus(true, "运行中");
         }, "z7x-str-wake").start();
     }
@@ -228,52 +234,76 @@ public class Z7xVpnService extends VpnService {
             acquireLocks();
             try {
                 VpnConfigManager.ensureHevConfig(this);
-                if (!startMihomoProcess()) {
-                    writeStatus(false, "代理核心启动失败");
-                    releaseLocks();
-                    return;
-                }
+                VpnConfigManager.ensureControllerSecretInConfig(this);
 
-                // Restore remembered node selection if present
-                String savedNode = VpnConfigManager.getSelectedNode(this);
-                if (!savedNode.isEmpty()) {
-                    MihomoApiClient.selectNode(savedNode);
-                }
-
+                // Validate per-app whitelist BEFORE starting Mihomo or establishing TUN:
+                // Never fall back to global proxy (addDisallowedApplication) when whitelist has 0 installed apps.
                 Builder builder = new Builder()
-                        .setSession("Z7X-Netflix")
+                        .setSession("Netflix-TV-Companion")
                         .setMtu(1500)
                         .addAddress("10.233.233.1", 30)
                         .addRoute("0.0.0.0", 0)
                         .addDnsServer("10.233.233.2");
 
-                int allowedCount = 0;
-                if (addAppIfInstalled(builder, VpnConfigManager.NETFLIX_PKG)) {
-                    allowedCount++;
-                }
-                if (addAppIfInstalled(builder, VpnConfigManager.NETFLIX_TV_PKG)) {
-                    allowedCount++;
-                }
-                if (VpnConfigManager.isIncludeYoutube(this)) {
-                    if (addAppIfInstalled(builder, VpnConfigManager.YOUTUBE_PKG)) {
-                        allowedCount++;
+                Set<String> allowedApps = VpnConfigManager.getAllowedApps(this);
+                Set<String> actuallyApplied = new LinkedHashSet<>();
+                String selfPkg = getPackageName();
+                for (String pkg : allowedApps) {
+                    if (pkg == null || pkg.isEmpty() || pkg.equals(selfPkg)) {
+                        continue;
                     }
-                    if (addAppIfInstalled(builder, VpnConfigManager.YOUTUBE_TV_PKG)) {
-                        allowedCount++;
+                    if (addAppIfInstalled(builder, pkg)) {
+                        actuallyApplied.add(pkg);
                     }
                 }
+                int allowedCount = actuallyApplied.size();
                 if (allowedCount == 0) {
-                    // Fallback safety: NEVER capture our own UID so routing loops remain impossible
-                    try {
-                        builder.addDisallowedApplication(getPackageName());
-                    } catch (PackageManager.NameNotFoundException ignored) {
+                    Log.w(TAG, "No installed apps matched allowed_apps whitelist; refusing to start global VPN");
+                    appliedAllowedCount = 0;
+                    appliedAllowedSig = "";
+                    writeStatus(false, "白名单中无已安装应用，请重新勾选");
+                    releaseLocks();
+                    return;
+                }
+
+                long launchedGen = VpnConfigManager.getActiveConfigGeneration(this);
+                if (!startMihomoProcess()) {
+                    // Auto-rollback ONLY if this exact launched generation is still unconfirmed
+                    if (VpnConfigManager.restoreBackupIfPendingGen(this, launchedGen)) {
+                        Log.w(TAG, "Unconfirmed config gen=" + launchedGen + " failed to start; rolled back to last-known-good backup");
+                        lastRollbackNotice = "新导入配置启动失败，已自动回滚至上一份可用配置";
+                        lastRollbackTs = System.currentTimeMillis();
+                        VpnConfigManager.ensureControllerSecretInConfig(this);
+                        if (!startMihomoProcess()) {
+                            appliedAllowedCount = 0;
+                            appliedAllowedSig = "";
+                            writeStatus(false, "代理核心启动失败");
+                            releaseLocks();
+                            return;
+                        }
+                    } else {
+                        appliedAllowedCount = 0;
+                        appliedAllowedSig = "";
+                        writeStatus(false, "代理核心启动失败");
+                        releaseLocks();
+                        return;
                     }
+                } else {
+                    VpnConfigManager.confirmConfigHealthyIfGen(this, launchedGen);
+                }
+
+                // Restore remembered node selection if present
+                String savedNode = VpnConfigManager.getSelectedNode(this);
+                if (!savedNode.isEmpty()) {
+                    MihomoApiClient.selectNode(this, savedNode);
                 }
 
                 tunPfd = builder.establish();
                 if (tunPfd == null) {
                     Log.e(TAG, "VpnService.Builder.establish() returned null");
                     stopMihomoProcess();
+                    appliedAllowedCount = 0;
+                    appliedAllowedSig = "";
                     writeStatus(false, "尚未授予 VPN 权限");
                     releaseLocks();
                     return;
@@ -287,11 +317,15 @@ public class Z7xVpnService extends VpnService {
                     Log.e(TAG, "TProxyStartService returned false");
                     closeTun();
                     stopMihomoProcess();
+                    appliedAllowedCount = 0;
+                    appliedAllowedSig = "";
                     writeStatus(false, "TUN 桥接启动失败");
                     releaseLocks();
                     return;
                 }
 
+                appliedAllowedCount = allowedCount;
+                appliedAllowedSig = VpnConfigManager.formatAllowedAppsSignature(actuallyApplied);
                 active = true;
                 writeStatus(true, "运行中");
                 startWatchdogLocked();
@@ -387,7 +421,7 @@ public class Z7xVpnService extends VpnService {
                             if (startMihomoProcess()) {
                                 String saved = VpnConfigManager.getSelectedNode(Z7xVpnService.this);
                                 if (!saved.isEmpty()) {
-                                    MihomoApiClient.selectNode(saved);
+                                    MihomoApiClient.selectNode(Z7xVpnService.this, saved);
                                 }
                             }
                         }
@@ -428,6 +462,8 @@ public class Z7xVpnService extends VpnService {
             }
             closeTun();
             stopMihomoProcess();
+            appliedAllowedCount = 0;
+            appliedAllowedSig = "";
             writeStatus(false, "已停止");
             releaseLocks();
         }
@@ -491,6 +527,12 @@ public class Z7xVpnService extends VpnService {
         p.setProperty("running", Boolean.toString(running));
         p.setProperty("message", message == null ? "" : message);
         p.setProperty("updated_at", Long.toString(System.currentTimeMillis()));
+        p.setProperty("applied_allowed_count", Integer.toString(running ? appliedAllowedCount : 0));
+        p.setProperty("applied_allowed_sig", running ? appliedAllowedSig : "");
+        if (lastRollbackTs > 0L && !lastRollbackNotice.isEmpty()) {
+            p.setProperty("rollback_ts", Long.toString(lastRollbackTs));
+            p.setProperty("rollback_notice", lastRollbackNotice);
+        }
 
         long selfRssKb = VpnConfigManager.readProcessRssKb(-1);
         long coreRssKb = mihomoPid > 0 ? VpnConfigManager.readProcessRssKb(mihomoPid) : 0L;
@@ -508,7 +550,7 @@ public class Z7xVpnService extends VpnService {
             } catch (Throwable ignored) {
             }
             try {
-                MihomoApiClient.ProxyGroupInfo info = MihomoApiClient.fetchProxyGroup();
+                MihomoApiClient.ProxyGroupInfo info = MihomoApiClient.fetchProxyGroup(this);
                 String activeNode = info.current;
                 if ("⚡ 自动优选".equals(activeNode) && !info.autoResolvedNow.isEmpty()) {
                     activeNode = "⚡ 自动优选 (" + info.autoResolvedNow + ")";

@@ -18,7 +18,9 @@ It pairs the **untouched official Netflix mobile/tablet client (`com.netflix.med
 ## Key Features / 核心特性
 
 ### 1. Ultra-Lightweight Per-App Proxy Tunnel (~25–33 MB RAM) / 极简分应用内置代理
-- **Kernel-Level Per-App Split Routing**: Uses `VpnService.Builder.addAllowedApplication()` to route **only** Netflix (`com.netflix.mediaclient`, `com.netflix.ninja`) and optionally YouTube (`com.google.android.youtube`, `com.google.android.youtube.tv`) through `tun0`. All domestic apps, launcher, and system traffic stay 100% direct at the Linux kernel level.
+- **Zero-ADB Phone QR/Web Config Onboarding**: Open **"📱 手机扫码传节点"** on your TV to launch an ephemeral, session-token-authenticated LAN upload page with an on-screen QR code—scan with any phone to paste a Clash subscription URL or upload a `.yaml` file directly without needing a PC or ADB.
+- **Visual Per-App Proxy Whitelist**: Open **"📺 分应用白名单"** on your TV to visually check/uncheck which installed apps (Netflix, Netflix TV, YouTube, SmartTube, Disney+, Spotify, Max, Prime Video, or any user app) route through the tunnel while keeping domestic apps 100% direct.
+- **Kernel-Level Per-App Split Routing**: Uses `VpnService.Builder.addAllowedApplication()` so all unselected domestic apps, launcher, and system traffic stay 100% direct at the Linux kernel level.
 - **Anti-Deadlock `hev-socks5-tunnel v2.18.0` + `mtu: 1500`**:
   - Zero Android 10+ ELF TLS reloc-17 crashes on 32-bit Android 9 (API 28) devices.
   - Pre-`2.19.0` (no 65 KB jumbo GSO/TSO writes), eliminating `/dev/net/tun` `ENOBUFS` 100% kernel CPU spin freezes under 2 GB RAM page fragmentation.
@@ -30,6 +32,7 @@ It pairs the **untouched official Netflix mobile/tablet client (`com.netflix.med
 - **High-Contrast Neon-Gold TV Focus Frame (`#FFD600`)**: Tracks Jetpack Compose deep focus nodes (`PinotUIEntity`, buttons, episode rows) with zero background polling—wrapping every focused poster and button in a crisp golden border clearly visible on a 100-inch wall.
 - **Home Focus-Trap Auto-Rescue**: Automatically fixes Netflix `9.x`'s overlapping `ComposeView` bug where pressing Back from a show's Details page traps D-pad focus between the top filter bar and bottom navigation bar.
 - **Dynamic `FLAG_KEEP_SCREEN_ON`**: Holds screen awake automatically while Netflix is in the foreground (preventing 5-minute screensavers from hijacking the hardware video decoder) and releases it immediately upon exit.
+- **Customizable TV Remote Keybindings**: Open **"🎮 自定义遥控快捷键"** on your TV to capture any idle hardware remote key (or pick presets like `INFO`, `GUIDE`, `CAPTIONS`, `PROG_RED`, `BOOKMARK`) for the Action Key & optional dedicated Search Key—compatible with Xiaomi/Dangbei/TCL ROMs that hijack the Menu key.
 - **Built-in "Are you still watching?" (`Interrupter`) Control**: Automatically detects Netflix's `继续观看 / 从头播放 / 停止播放` prompt inside the player—press **OK** to immediately resume, or use **Up/Down + OK** with the golden highlight box to pick any option.
 
 ---
@@ -74,10 +77,12 @@ It pairs the **untouched official Netflix mobile/tablet client (`com.netflix.med
    - `netflix-tv-companion-arm64-v8a.apk` (~25 MB) — for 64-bit Android TV / boxes
    - `netflix-tv-companion-universal.apk` (~49 MB) — works on both architectures
 2. Install on your TV/projector (via USB or `adb install -r <apk>`).
-3. Push your own Clash/Mihomo YAML proxy profile from your PC over LAN ADB:
-   ```bash
-   python scripts/push_clash_nodes.py --device <TV_IP>:5555 --profile /path/to/your-clash-profile.yaml
-   ```
+3. **Import your proxy nodes (2 ways)**:
+   - **Zero-ADB Phone QR (Easiest)**: Launch **Netflix TV Companion** on your TV -> click **📱 手机扫码传节点** -> scan the QR code with your phone -> paste your Clash subscription URL or upload a `.yaml` file!
+   - **Or via PC ADB**:
+     ```bash
+     python scripts/push_clash_nodes.py --device <TV_IP>:5555 --profile /path/to/your-clash-profile.yaml
+     ```
 4. Enable **Accessibility (`Netflix TV 遥控器外骨骼`)** and grant **VPN permission** (or run `scripts/deploy_to_tv.ps1 -Device <TV_IP>:5555 -SkipBuild -ApkPath <apk>` to configure everything automatically via ADB).
 
 ### Option B: Build from Source / 从源码编译

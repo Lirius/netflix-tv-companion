@@ -1,5 +1,7 @@
 package com.z7x.netflixcompanion;
 
+import android.content.Context;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -28,17 +30,21 @@ public final class MihomoApiClient {
     private MihomoApiClient() {
     }
 
-    public static boolean isControllerAlive() {
+    private static String resolveSecret(Context context) {
+        return context != null ? VpnConfigManager.getOrCreateControllerSecret(context) : "";
+    }
+
+    public static boolean isControllerAlive(Context context) {
         try {
-            String res = request("GET", BASE_URL + "/version", null, 1200);
+            String res = request("GET", BASE_URL + "/version", null, 1200, resolveSecret(context));
             return res != null && res.contains("version");
         } catch (Exception e) {
             return false;
         }
     }
 
-    public static ProxyGroupInfo fetchProxyGroup() throws Exception {
-        String raw = request("GET", BASE_URL + "/proxies", null, 2500);
+    public static ProxyGroupInfo fetchProxyGroup(Context context) throws Exception {
+        String raw = request("GET", BASE_URL + "/proxies", null, 2500, resolveSecret(context));
         ProxyGroupInfo info = new ProxyGroupInfo();
         if (raw == null || raw.isEmpty()) {
             return info;
@@ -86,43 +92,47 @@ public final class MihomoApiClient {
         return info;
     }
 
-    public static boolean selectNode(String nodeName) {
+    public static boolean selectNode(Context context, String nodeName) {
         if (nodeName == null || nodeName.isEmpty()) {
             return false;
         }
         try {
             JSONObject body = new JSONObject();
             body.put("name", nodeName);
-            request("PUT", BASE_URL + "/proxies/PROXY", body.toString(), 2500);
+            request("PUT", BASE_URL + "/proxies/PROXY", body.toString(), 2500, resolveSecret(context));
             return true;
         } catch (Exception e) {
             return false;
         }
     }
 
-    public static void triggerGroupDelayTest() {
+    public static void triggerGroupDelayTest(Context context) {
         try {
             String encodedGroup = URLEncoder.encode("PROXY", "UTF-8").replace("+", "%20");
             String testUrl = URLEncoder.encode("http://www.gstatic.com/generate_204", "UTF-8");
-            request("GET", BASE_URL + "/group/" + encodedGroup + "/delay?url=" + testUrl + "&timeout=4000", null, 5500);
+            request("GET", BASE_URL + "/group/" + encodedGroup + "/delay?url=" + testUrl + "&timeout=4000",
+                    null, 5500, resolveSecret(context));
         } catch (Exception ignored) {
         }
     }
 
-    public static void closeAllConnections() {
+    public static void closeAllConnections(Context context) {
         try {
-            request("DELETE", BASE_URL + "/connections", null, 2000);
+            request("DELETE", BASE_URL + "/connections", null, 2000, resolveSecret(context));
         } catch (Exception ignored) {
         }
     }
 
-    private static String request(String method, String urlStr, String jsonBody, int timeoutMs) throws Exception {
+    private static String request(String method, String urlStr, String jsonBody, int timeoutMs, String secret) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         try {
             conn.setRequestMethod(method);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
+            if (secret != null && !secret.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + secret);
+            }
             if (jsonBody != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");

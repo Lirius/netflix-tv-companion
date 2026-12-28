@@ -114,6 +114,9 @@ if (-not $SkipNodeSync) {
         $pyArgs += @("--profile", $ProfilePath)
     }
     python @pyArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Node sync script failed with exit code $LASTEXITCODE"
+    }
 }
 
 & $adb -s $Device shell "settings delete secure always_on_vpn_app; settings put secure always_on_vpn_app com.z7x.netflixcompanion; settings put secure always_on_vpn_lockdown 0"

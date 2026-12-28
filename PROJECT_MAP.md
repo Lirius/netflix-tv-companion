@@ -2,27 +2,27 @@
 
 ## Current Status
 - **Mode**: Maintenance
-- **Goal**: Maintain the clean, privacy-sanitized, multi-ABI open-source release of **Netflix Companion for Non-Certified Android TV & Projectors (with Built-in Per-App Proxy)**.
-- **Current**: Maintenance (`P1` verified & released as `v1.0.0`)
-- **Next**: None (`P2` & `P3` are Deferred)
-- **Authorized Scope**: Maintenance only.
+- **Goal**: Maintain public open-source `netflix-tv-companion` (`v1.1.0`) for non-certified Android TVs & projectors.
+- **Current**: Maintenance (`P1`, `P2`, `P3` all completed and verified)
+- **Next**: None (awaiting future user-authorized roadmap items)
+- **Authorized Scope**: Maintenance.
 
 ## Phase Roadmap
 
 | ID | Phase | DependsOn | Status | Acceptance / Evidence |
 | :--- | :--- | :--- | :--- | :--- |
-| `P1` | Open-source sanitization, dual-ABI packaging, CI & `v1.0.0` public release | — | Done | Privacy scan 0 leaks; `armeabi-v7a` (24.0 MB), `arm64-v8a` (23.7 MB), `universal` (47.1 MB) Release APKs built cleanly; public repo + CI + `v1.0.0` tag published. |
-| `P2` | Zero-ADB LAN QR/Web config uploader & visual per-app proxy selector | `P1` | Deferred | Resume when user authorizes zero-ADB phone-QR onboarding & multi-app checklist. |
-| `P3` | Customizable TV remote keybindings (for ROMs hijacking Menu key) | `P1` | Deferred | Resume when user authorizes per-brand key remapping UI. |
+| `P1` | Open-source sanitization, dual-ABI packaging, CI & `v1.0.0` public release | — | Done | Published public repo & `v1.0.0` release with 3 split APKs. |
+| `P2` | Zero-ADB LAN QR/Web config uploader & visual per-app proxy selector | `P1` | Done | `QrCodeGenerator` (108/108 ZXing + BCH/RS), `ClashYamlConverter` edge-case unit tests, lock-free `-t` dry-run validation & generation-versioned LKG rollback, `LanConfigServer` single-use token + concurrency/lifecycle hardening, `ListView` full app whitelist & honest `applied_allowed_sig` status; passed dual-ABI `assembleRelease` + lint & dual external audit. |
+| `P3` | Customizable TV remote keybindings (for ROMs hijacking Menu key) | `P1` | Done | Interactive key-capture dialog + presets, protected core-key guard, bidirectional conflict cleanup, cross-process `.prefs.lock` + monotonic `prefs_ver`, O(1) `Os.stat` hot-path sync in `NetflixRemoteService`, Companion foreground guard; passed unit tests & dual external audit. |
 
 ## Module Inventory
 
 | Module | Path | Responsibility | Dependencies |
 | :--- | :--- | :--- | :--- |
-| Tunnel Core | `app/src/main/java/com/z7x/netflixcompanion/Z7xVpnService.java`, `VpnConfigManager.java`, `MihomoApiClient.java`, `hev/htproxy/TProxyService.java` | Per-App VPN (`tun0` + `hev-socks5-tunnel 2.18.0` + `mihomo`), low-RAM keepalive, sleep/STR wake flush | Android `VpnService`, native `.so` fetched at build time |
-| Remote Exoskeleton | `app/src/main/java/com/z7x/netflixcompanion/NetflixRemoteService.java` | Compose deep-focus highlight frame, Home bar trap rescue, Player playback/subtitle/episode/Interrupter mapping, dynamic `FLAG_KEEP_SCREEN_ON` | Android `AccessibilityService` |
-| TV Dashboard UI | `app/src/main/java/com/z7x/netflixcompanion/MainActivity.java`, `BootReceiver.java` | D-pad TV launcher, remote keyboard search, node switcher/speedtest, status telemetry | `VpnConfigManager`, `MihomoApiClient` |
-| Generic Tooling & CI | `scripts/*`, `docs/ci/build-apk.yml.example` | Cross-platform dual-ABI dep fetcher, generic ADB deployer, Clash node sync, optional CI template | PowerShell / Bash / Python 3 / Gradle |
+| Tunnel Core | `Z7xVpnService.java`, `VpnConfigManager.java`, `MihomoApiClient.java`, `TProxyService.java` | Per-App VPN (`tun0` + `hev-socks5-tunnel 2.18.0` + `mihomo`), Bearer-authenticated local controller, generation-versioned rollback, dynamic allowed-app list, STR wake flush | Android `VpnService` |
+| LAN QR Config Importer | `QrCodeGenerator.java`, `ClashYamlConverter.java`, `LanConfigServer.java` | Zero-dep ISO-18004 QR renderer, Clash YAML/URL-to-minimal-Mihomo converter, ephemeral token-authenticated LAN HTTP server with isolated `-t` validation | Pure Java `ServerSocket` + `HttpURLConnection` |
+| Remote Exoskeleton | `NetflixRemoteService.java` | Compose deep-focus highlight frame, Home bar trap rescue, Interrupter prompt support, customizable keycodes with O(1) `Os.stat` sync | Android `AccessibilityService` |
+| TV Dashboard UI | `MainActivity.java`, `BootReceiver.java` | D-pad launcher, QR config dialog, recycled `ListView` app checklist, interactive remote key-capture dialog | `VpnConfigManager`, `LanConfigServer` |
 
 ## Scope Changes
-- Initialized from verified personal Z7X build into a fresh public repository (`netflix-tv-companion`) with zero inherited private git history.
+- Completed `P2` + `P3` + multi-round dual third-party review (Codex GPT-6.3 Astra High + DeepSeek) and transitioned back to `Mode: Maintenance` for `v1.1.0` public release.
