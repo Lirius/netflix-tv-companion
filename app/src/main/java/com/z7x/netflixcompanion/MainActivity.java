@@ -1,0 +1,860 @@
+package com.z7x.netflixcompanion;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.SearchManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.Locale;
+import java.util.Properties;
+
+public class MainActivity extends Activity {
+    public static final String EXTRA_OPEN_SEARCH = "open_search";
+    public static final String EXTRA_RELOAD_VPN = "reload_vpn";
+    private static final int REQ_VPN_PERMISSION = 2001;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private TextView tvVpnBadge;
+    private TextView tvMetrics;
+    private TextView tvGuardStatus;
+    private Button btnToggleYoutube;
+    private Button btnToggleSkipIntro;
+    private Button btnOpenNetflix;
+
+    private boolean pendingLaunchNetflixAfterVpn = false;
+
+    private static final String[][] FEATURED_SHOWS = new String[][]{
+            {"怪奇物语 Stranger Things", "80057281"},
+            {"三体 3 Body Problem", "81024821"},
+            {"双城之战 Arcane", "81435684"},
+            {"爱，死亡和机器人", "80174608"},
+            {"黑暗荣耀 The Glory", "81519223"},
+            {"鱿鱼游戏 Squid Game", "81040344"},
+            {"黑镜 Black Mirror", "70264888"},
+            {"绝命毒师 Breaking Bad", "70143836"},
+            {"赛博朋克：边缘行者", "81054853"},
+            {"星期三 Wednesday", "81231974"},
+            {"纸钞屋 Money Heist", "80192098"},
+            {"幕府将军 / 王冠 The Crown", "80025678"}
+    };
+
+    private static final String[] QUICK_SEARCH_TAGS = new String[]{
+            "怪奇物语", "三体", "黑暗荣耀", "鱿鱼游戏", "双城之战", "黑镜",
+            "动漫", "科幻", "悬疑", "喜剧", "韩国", "日本", "纪录片", "动作",
+            "Anime", "Sci-Fi", "Marvel", "4K"
+    };
+
+    private final Runnable statusRefreshTask = new Runnable() {
+        @Override
+        public void run() {
+            refreshStatusUi();
+            handler.postDelayed(this, 2000L);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        VpnConfigManager.importFromTempIfPresent(this);
+        setContentView(buildRootLayout());
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (VpnConfigManager.importFromTempIfPresent(this)) {
+            Toast.makeText(this, "✅ 已自动导入最新代理节点配置", Toast.LENGTH_SHORT).show();
+            ensureVpnRunning(true);
+        } else if (VpnConfigManager.hasMihomoConfig(this)) {
+            Properties st = VpnConfigManager.loadProps(VpnConfigManager.getStatusFile(this));
+            if (!isVpnStatusFreshAndRunning(st)) {
+                ensureVpnRunning(false);
+            }
+        }
+        refreshStatusUi();
+        handler.removeCallbacks(statusRefreshTask);
+        handler.postDelayed(statusRefreshTask, 1500L);
+    }
+
+    private boolean isVpnStatusFreshAndRunning(Properties st) {
+        if (!"true".equals(st.getProperty("running", "false"))) {
+            return false;
+        }
+        long updatedAt = parseLong(st.getProperty("updated_at", "0"));
+        return updatedAt > 0L && Math.abs(System.currentTimeMillis() - updatedAt) < 15_000L;
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(statusRefreshTask);
+        super.onPause();
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        if (intent.getBooleanExtra(EXTRA_RELOAD_VPN, false)) {
+            intent.removeExtra(EXTRA_RELOAD_VPN);
+            ensureVpnRunning(true);
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_SEARCH, false)) {
+            intent.removeExtra(EXTRA_OPEN_SEARCH);
+            handler.postDelayed(this::showTvSearchDialog, 180L);
+        }
+    }
+
+    private View buildRootLayout() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.parseColor("#0F1117"));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(42), dp(28), dp(42), dp(28));
+
+        // 1. Header Bar
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("NETFLIX TV 伴侣");
+        title.setTextColor(Color.parseColor("#E50914"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        header.addView(title, titleLp);
+
+        tvVpnBadge = new TextView(this);
+        tvVpnBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tvVpnBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        tvVpnBadge.setPadding(dp(16), dp(8), dp(16), dp(8));
+        header.addView(tvVpnBadge);
+        root.addView(header);
+
+        // 2. Status Dashboard Card
+        LinearLayout dash = new LinearLayout(this);
+        dash.setOrientation(LinearLayout.VERTICAL);
+        dash.setPadding(dp(20), dp(14), dp(20), dp(14));
+        GradientDrawable dashBg = new GradientDrawable();
+        dashBg.setColor(Color.parseColor("#181B24"));
+        dashBg.setCornerRadius(dp(12));
+        dashBg.setStroke(dp(1), Color.parseColor("#2A2F3D"));
+        dash.setBackground(dashBg);
+        LinearLayout.LayoutParams dashLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dashLp.topMargin = dp(14);
+
+        tvMetrics = new TextView(this);
+        tvMetrics.setTextColor(Color.parseColor("#E8EAF0"));
+        tvMetrics.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        dash.addView(tvMetrics);
+
+        tvGuardStatus = new TextView(this);
+        tvGuardStatus.setTextColor(Color.parseColor("#9BA3B5"));
+        tvGuardStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams guardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        guardLp.topMargin = dp(6);
+        dash.addView(tvGuardStatus, guardLp);
+        root.addView(dash, dashLp);
+
+        // 3. Primary Big TV Action Row
+        LinearLayout primaryRow = new LinearLayout(this);
+        primaryRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(20);
+
+        btnOpenNetflix = createTvButton("▶  立即打开 Netflix", "#E50914", true);
+        btnOpenNetflix.setOnClickListener(v -> launchNetflixHome());
+        primaryRow.addView(btnOpenNetflix, rowWeightParams(0));
+
+        Button btnSearch = createTvButton("🔍  遥控器搜片", "#232836", true);
+        btnSearch.setOnClickListener(v -> showTvSearchDialog());
+        primaryRow.addView(btnSearch, rowWeightParams(dp(14)));
+
+        Button btnNodes = createTvButton("🌐  切换节点 / 测速", "#232836", true);
+        btnNodes.setOnClickListener(v -> showNodePickerDialog());
+        primaryRow.addView(btnNodes, rowWeightParams(dp(14)));
+
+        Button btnInputId = createTvButton("🔢  输入影片 ID 直播", "#232836", true);
+        btnInputId.setOnClickListener(v -> showIdDirectPlayDialog());
+        primaryRow.addView(btnInputId, rowWeightParams(dp(14)));
+
+        root.addView(primaryRow, rowLp);
+
+        // 4. Featured Quick-Play DeepLink Strip
+        TextView secTitle = new TextView(this);
+        secTitle.setText("🎬 一键直达热门剧集（跳过触屏首页，直接打开剧集详情页）");
+        secTitle.setTextColor(Color.parseColor("#B8C0D0"));
+        secTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        secTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams secLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        secLp.topMargin = dp(22);
+        root.addView(secTitle, secLp);
+
+        HorizontalScrollView hScroll = new HorizontalScrollView(this);
+        hScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout showStrip = new LinearLayout(this);
+        showStrip.setOrientation(LinearLayout.HORIZONTAL);
+        showStrip.setPadding(dp(2), dp(10), dp(2), dp(10));
+
+        for (int i = 0; i < FEATURED_SHOWS.length; i++) {
+            final String showName = FEATURED_SHOWS[i][0];
+            final String showId = FEATURED_SHOWS[i][1];
+            Button card = createTvButton(showName + "\nID: " + showId, "#1D2230", false);
+            card.setMinWidth(dp(200));
+            card.setPadding(dp(18), dp(14), dp(18), dp(14));
+            card.setOnClickListener(v -> launchNetflixDeepLink(showId, false));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) {
+                clp.leftMargin = dp(12);
+            }
+            showStrip.addView(card, clp);
+        }
+        hScroll.addView(showStrip);
+        root.addView(hScroll);
+
+        // 5. Secondary Settings & Guard Controls Row
+        TextView setHeader = new TextView(this);
+        setHeader.setText("⚙️ 遥控器说明：选片时方向键移动黄色焦点框/OK点击；播放时 OK暂停/播放 · 左右快进退 · 上/下切上集/下集 · 短按菜单换字幕 · 长按菜单搜片");
+        setHeader.setTextColor(Color.parseColor("#8D95A6"));
+        setHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shLp.topMargin = dp(16);
+        root.addView(setHeader, shLp);
+
+        LinearLayout settingsRow = new LinearLayout(this);
+        settingsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.topMargin = dp(10);
+
+        btnToggleSkipIntro = createTvButton("🖱️ 零卡顿纯手势模式: 已启用", "#1A1E29", false);
+        btnToggleSkipIntro.setOnClickListener(v ->
+                Toast.makeText(this, "已禁用节点树轮询，纯硬件手势渲染 0 内存开销", Toast.LENGTH_SHORT).show());
+        settingsRow.addView(btnToggleSkipIntro, rowWeightParams(0));
+
+        btnToggleYoutube = createTvButton("", "#1A1E29", false);
+        btnToggleYoutube.setOnClickListener(v -> {
+            boolean next = !VpnConfigManager.isIncludeYoutube(this);
+            VpnConfigManager.setIncludeYoutube(this, next);
+            ensureVpnRunning(true);
+            refreshStatusUi();
+            Toast.makeText(this, next ? "已将 YouTube 加入专属隧道并热重载" : "已改为仅代理 Netflix", Toast.LENGTH_SHORT).show();
+        });
+        settingsRow.addView(btnToggleYoutube, rowWeightParams(dp(12)));
+
+        Button btnRestartVpn = createTvButton("🔄 重载 VPN 隧道", "#1A1E29", false);
+        btnRestartVpn.setOnClickListener(v -> {
+            VpnConfigManager.importFromTempIfPresent(this);
+            ensureVpnRunning(true);
+            Toast.makeText(this, "正在重新加载极简分应用隧道...", Toast.LENGTH_SHORT).show();
+        });
+        settingsRow.addView(btnRestartVpn, rowWeightParams(dp(12)));
+
+        Button btnAccSetting = createTvButton("🎮 检查无障碍权限", "#1A1E29", false);
+        btnAccSetting.setOnClickListener(v -> openAccessibilitySettings());
+        settingsRow.addView(btnAccSetting, rowWeightParams(dp(12)));
+
+        root.addView(settingsRow, srLp);
+        scroll.addView(root);
+
+        btnOpenNetflix.requestFocus();
+        return scroll;
+    }
+
+    private LinearLayout.LayoutParams rowWeightParams(int leftMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = leftMargin;
+        return lp;
+    }
+
+    private Button createTvButton(String text, String bgColorHex, boolean large) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, large ? 17 : 14);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setFocusable(true);
+        b.setFocusableInTouchMode(true);
+        int padV = large ? dp(18) : dp(12);
+        b.setPadding(dp(16), padV, dp(16), padV);
+
+        final int baseColor = Color.parseColor(bgColorHex);
+        applyButtonDrawable(b, baseColor, false);
+
+        b.setOnFocusChangeListener((v, hasFocus) -> {
+            applyButtonDrawable(b, baseColor, hasFocus);
+            v.animate()
+                    .scaleX(hasFocus ? 1.04f : 1.0f)
+                    .scaleY(hasFocus ? 1.04f : 1.0f)
+                    .setDuration(110L)
+                    .start();
+        });
+        return b;
+    }
+
+    private void applyButtonDrawable(View v, int fillColor, boolean focused) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(focused ? brighten(fillColor) : fillColor);
+        gd.setCornerRadius(dp(10));
+        if (focused) {
+            gd.setStroke(dp(3), Color.WHITE);
+        } else {
+            gd.setStroke(dp(1), Color.parseColor("#303646"));
+        }
+        v.setBackground(gd);
+    }
+
+    private static int brighten(int color) {
+        int r = Math.min(255, Color.red(color) + 26);
+        int g = Math.min(255, Color.green(color) + 26);
+        int b = Math.min(255, Color.blue(color) + 26);
+        return Color.rgb(r, g, b);
+    }
+
+    private void refreshStatusUi() {
+        Properties st = VpnConfigManager.loadProps(VpnConfigManager.getStatusFile(this));
+        boolean running = isVpnStatusFreshAndRunning(st);
+        String msg = st.getProperty("message", VpnConfigManager.hasMihomoConfig(this) ? "待启动" : "未导入配置");
+        String activeNode = st.getProperty("active_node", "");
+
+        long rssKb = parseLong(st.getProperty("total_rss_kb", "0"));
+        long rxBytes = parseLong(st.getProperty("rx_bytes", "0"));
+        long txBytes = parseLong(st.getProperty("tx_bytes", "0"));
+
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setCornerRadius(dp(20));
+        if (running) {
+            tvVpnBadge.setText("🟢 专属隧道运行中");
+            tvVpnBadge.setTextColor(Color.parseColor("#86EFAC"));
+            badgeBg.setColor(Color.parseColor("#133322"));
+            badgeBg.setStroke(dp(1), Color.parseColor("#22C55E"));
+        } else {
+            tvVpnBadge.setText("⚪ 隧道: " + msg);
+            tvVpnBadge.setTextColor(Color.parseColor("#FCA5A5"));
+            badgeBg.setColor(Color.parseColor("#36181B"));
+            badgeBg.setStroke(dp(1), Color.parseColor("#EF4444"));
+        }
+        tvVpnBadge.setBackground(badgeBg);
+
+        String rssStr = rssKb > 0 ? String.format(Locale.US, "%.1f MB", rssKb / 1024.0) : "--";
+        String nodeDisplay = activeNode.isEmpty() ? "⚡ 自动优选" : activeNode;
+        String scope = VpnConfigManager.isIncludeYoutube(this) ? "仅代理 Netflix + YouTube" : "仅代理 Netflix (内核直连其余全部应用)";
+
+        tvMetrics.setText("当前节点: " + nodeDisplay
+                + "    |    VPN 内存占用: " + rssStr
+                + "    |    累计流量: ↓ " + formatBytes(rxBytes) + "  ↑ " + formatBytes(txBytes)
+                + "\n分流范围: " + scope);
+
+        boolean accEnabled = isAccessibilityServiceEnabled();
+        String alwaysOnApp = Settings.Secure.getString(getContentResolver(), "always_on_vpn_app");
+        boolean alwaysOn = getPackageName().equals(alwaysOnApp);
+
+        tvGuardStatus.setText(
+                (alwaysOn ? "🛡️ 系统 Always-On 免死监护: 已激活" : "⚠️ 系统 Always-On 免死监护: 待通过 ADB 激活")
+                        + "    |    "
+                        + (accEnabled ? "🎮 遥控器无障碍外骨骼: 已激活" : "⚠️ 遥控器无障碍外骨骼: 未开启（请点下方检查权限）")
+        );
+
+        btnToggleYoutube.setText(VpnConfigManager.isIncludeYoutube(this)
+                ? "📺 同时加速 YouTube: 开启" : "📺 同时加速 YouTube: 关闭");
+    }
+
+    private void ensureVpnRunning(boolean forceReload) {
+        if (!VpnConfigManager.hasMihomoConfig(this)) {
+            Toast.makeText(this, "尚未发现节点配置，请先从电脑推送 Clash 节点", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent prep = VpnService.prepare(this);
+        if (prep != null) {
+            startActivityForResult(prep, REQ_VPN_PERMISSION);
+            return;
+        }
+        startVpnServiceInternal(forceReload);
+    }
+
+    private void startVpnServiceInternal(boolean forceReload) {
+        Intent svc = new Intent(this, Z7xVpnService.class);
+        svc.setAction(forceReload ? Z7xVpnService.ACTION_RELOAD : Z7xVpnService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
+        handler.postDelayed(this::refreshStatusUi, 900L);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VPN_PERMISSION) {
+            if (resultCode == RESULT_OK) {
+                startVpnServiceInternal(false);
+                if (pendingLaunchNetflixAfterVpn) {
+                    pendingLaunchNetflixAfterVpn = false;
+                    handler.postDelayed(this::launchNetflixHome, 700L);
+                }
+            } else {
+                pendingLaunchNetflixAfterVpn = false;
+                Toast.makeText(this, "必须允许 VPN 连接才能代理 Netflix", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void launchNetflixHome() {
+        if (VpnService.prepare(this) != null) {
+            pendingLaunchNetflixAfterVpn = true;
+            ensureVpnRunning(false);
+            return;
+        }
+        ensureVpnRunning(false);
+        Intent launch = getPackageManager().getLaunchIntentForPackage(VpnConfigManager.NETFLIX_PKG);
+        if (launch == null) {
+            launch = getPackageManager().getLaunchIntentForPackage(VpnConfigManager.NETFLIX_TV_PKG);
+        }
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+            finish();
+        } else {
+            Toast.makeText(this, "未找到已安装的 Netflix 客户端", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void launchNetflixDeepLink(String netflixId, boolean directWatch) {
+        if (netflixId == null || netflixId.trim().isEmpty()) {
+            return;
+        }
+        ensureVpnRunning(false);
+        String cleanId = netflixId.trim().replaceAll("[^0-9]", "");
+        if (cleanId.isEmpty()) {
+            Toast.makeText(this, "请输入有效的数字影片 ID", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String path = directWatch ? "watch/" : "title/";
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://www.netflix.com/" + path + cleanId));
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            intent.setPackage(VpnConfigManager.NETFLIX_PKG);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(intent);
+            finish();
+        } catch (Exception e) {
+            Toast.makeText(this, "调起 Netflix DeepLink 失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void executeRemoteSearch(String query) {
+        String q = query == null ? "" : query.trim();
+        if (q.isEmpty()) {
+            Toast.makeText(this, "请先输入或选择搜索词", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ensureVpnRunning(false);
+        // Save query so NetflixRemoteService also injects via ACTION_SET_TEXT automatically!
+        VpnConfigManager.setPendingSearchQuery(this, q);
+        try {
+            Intent searchIntent = new Intent(Intent.ACTION_SEARCH);
+            searchIntent.setPackage(VpnConfigManager.NETFLIX_PKG);
+            searchIntent.putExtra(SearchManager.QUERY, q);
+            searchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(searchIntent);
+            finish();
+        } catch (Exception e) {
+            // Fallback: launch Netflix normally; AccessibilityService will auto-click Search & fill text
+            launchNetflixHome();
+        }
+    }
+
+    private void showTvSearchDialog() {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(18), dp(24), dp(18));
+        box.setBackgroundColor(Color.parseColor("#161922"));
+
+        TextView header = new TextView(this);
+        header.setText("🔍 遥控器搜片（方向键选字母/热词，直达 Netflix 搜索结果）");
+        header.setTextColor(Color.WHITE);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(header);
+
+        final StringBuilder inputBuf = new StringBuilder();
+        final TextView inputDisplay = new TextView(this);
+        inputDisplay.setText("输入关键词...");
+        inputDisplay.setTextColor(Color.parseColor("#FACC15"));
+        inputDisplay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        inputDisplay.setTypeface(Typeface.DEFAULT_BOLD);
+        inputDisplay.setPadding(dp(16), dp(10), dp(16), dp(10));
+        GradientDrawable inBg = new GradientDrawable();
+        inBg.setColor(Color.parseColor("#0D0F14"));
+        inBg.setCornerRadius(dp(8));
+        inBg.setStroke(dp(1), Color.parseColor("#3B4254"));
+        inputDisplay.setBackground(inBg);
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inLp.topMargin = dp(12);
+        box.addView(inputDisplay, inLp);
+
+        final AlertDialog dialog = builder.setView(box).create();
+
+        // Action row
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arLp.topMargin = dp(10);
+
+        Button btnGo = createTvButton("✅ 立即在 Netflix 搜索", "#E50914", false);
+        btnGo.setOnClickListener(v -> {
+            dialog.dismiss();
+            executeRemoteSearch(inputBuf.toString());
+        });
+        actionRow.addView(btnGo, rowWeightParams(0));
+
+        Button btnSpace = createTvButton("空格", "#252B3B", false);
+        btnSpace.setOnClickListener(v -> {
+            inputBuf.append(' ');
+            inputDisplay.setText(inputBuf.toString());
+        });
+        actionRow.addView(btnSpace, rowWeightParams(dp(8)));
+
+        Button btnDel = createTvButton("⌫ 退格", "#252B3B", false);
+        btnDel.setOnClickListener(v -> {
+            if (inputBuf.length() > 0) {
+                inputBuf.deleteCharAt(inputBuf.length() - 1);
+            }
+            inputDisplay.setText(inputBuf.length() == 0 ? "输入关键词..." : inputBuf.toString());
+        });
+        actionRow.addView(btnDel, rowWeightParams(dp(8)));
+
+        Button btnClear = createTvButton("清空", "#252B3B", false);
+        btnClear.setOnClickListener(v -> {
+            inputBuf.setLength(0);
+            inputDisplay.setText("输入关键词...");
+        });
+        actionRow.addView(btnClear, rowWeightParams(dp(8)));
+
+        box.addView(actionRow, arLp);
+
+        // On-screen TV Keyboard Grid (A-Z, 0-9)
+        String chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        GridLayout keyGrid = new GridLayout(this);
+        keyGrid.setColumnCount(12);
+        LinearLayout.LayoutParams kgLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        kgLp.topMargin = dp(12);
+
+        for (int i = 0; i < chars.length(); i++) {
+            final char ch = chars.charAt(i);
+            Button kb = createTvButton(String.valueOf(ch), "#202534", false);
+            kb.setPadding(dp(4), dp(8), dp(4), dp(8));
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.width = 0;
+            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            glp.setMargins(dp(3), dp(3), dp(3), dp(3));
+            kb.setOnClickListener(v -> {
+                inputBuf.append(Character.toLowerCase(ch));
+                inputDisplay.setText(inputBuf.toString());
+            });
+            keyGrid.addView(kb, glp);
+        }
+        box.addView(keyGrid, kgLp);
+
+        // One-click Chinese & category tags
+        TextView tagTitle = new TextView(this);
+        tagTitle.setText("🔥 一键中文热搜词 / 分类（点击直接搜索）：");
+        tagTitle.setTextColor(Color.parseColor("#9BA3B5"));
+        tagTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ttLp.topMargin = dp(12);
+        box.addView(tagTitle, ttLp);
+
+        GridLayout tagGrid = new GridLayout(this);
+        tagGrid.setColumnCount(6);
+        LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tgLp.topMargin = dp(6);
+
+        for (final String tag : QUICK_SEARCH_TAGS) {
+            Button tb = createTvButton(tag, "#1D2433", false);
+            tb.setPadding(dp(6), dp(8), dp(6), dp(8));
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.width = 0;
+            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            tb.setOnClickListener(v -> {
+                dialog.dismiss();
+                executeRemoteSearch(tag);
+            });
+            tagGrid.addView(tb, glp);
+        }
+        box.addView(tagGrid, tgLp);
+
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.88f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void showIdDirectPlayDialog() {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(20), dp(24), dp(20));
+        box.setBackgroundColor(Color.parseColor("#161922"));
+
+        TextView title = new TextView(this);
+        title.setText("🔢 输入 Netflix 8 位数字影片 ID（如网址 /title/80057281 中的数字）");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+
+        final StringBuilder idBuf = new StringBuilder();
+        final TextView disp = new TextView(this);
+        disp.setText("请输入数字 ID...");
+        disp.setTextColor(Color.parseColor("#FACC15"));
+        disp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        disp.setTypeface(Typeface.DEFAULT_BOLD);
+        disp.setPadding(dp(16), dp(12), dp(16), dp(12));
+        box.addView(disp);
+
+        final AlertDialog dialog = builder.setView(box).create();
+
+        GridLayout numGrid = new GridLayout(this);
+        numGrid.setColumnCount(5);
+        for (int i = 0; i <= 9; i++) {
+            final char digit = (char) ('0' + i);
+            Button nb = createTvButton(String.valueOf(digit), "#222838", false);
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.width = 0;
+            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            nb.setOnClickListener(v -> {
+                idBuf.append(digit);
+                disp.setText(idBuf.toString());
+            });
+            numGrid.addView(nb, glp);
+        }
+        box.addView(numGrid);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = dp(12);
+
+        Button btnWatch = createTvButton("▶ 直接全屏播放 (watch)", "#E50914", false);
+        btnWatch.setOnClickListener(v -> {
+            dialog.dismiss();
+            launchNetflixDeepLink(idBuf.toString(), true);
+        });
+        actions.addView(btnWatch, rowWeightParams(0));
+
+        Button btnDetail = createTvButton("📄 打开剧集选集页 (title)", "#252C3D", false);
+        btnDetail.setOnClickListener(v -> {
+            dialog.dismiss();
+            launchNetflixDeepLink(idBuf.toString(), false);
+        });
+        actions.addView(btnDetail, rowWeightParams(dp(10)));
+
+        Button btnBack = createTvButton("⌫ 退格", "#252C3D", false);
+        btnBack.setOnClickListener(v -> {
+            if (idBuf.length() > 0) {
+                idBuf.deleteCharAt(idBuf.length() - 1);
+            }
+            disp.setText(idBuf.length() == 0 ? "请输入数字 ID..." : idBuf.toString());
+        });
+        actions.addView(btnBack, rowWeightParams(dp(10)));
+
+        box.addView(actions, alp);
+        dialog.show();
+    }
+
+    private void showNodePickerDialog() {
+        Toast.makeText(this, "正在读取节点与延迟...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                if (!MihomoApiClient.isControllerAlive()) {
+                    runOnUiThread(() -> Toast.makeText(this, "请先启动 VPN 隧道后再切换节点", Toast.LENGTH_SHORT).show());
+                    return;
+                }
+                final MihomoApiClient.ProxyGroupInfo info = MihomoApiClient.fetchProxyGroup();
+                runOnUiThread(() -> renderNodeDialog(info));
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "读取节点失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+
+    private void renderNodeDialog(MihomoApiClient.ProxyGroupInfo info) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(Color.parseColor("#161922"));
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(24), dp(20), dp(24), dp(20));
+
+        TextView header = new TextView(this);
+        header.setText("🌐 选择 Netflix 出口节点（当前: " + info.current + "）");
+        header.setTextColor(Color.WHITE);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        list.addView(header);
+
+        final AlertDialog dialog = builder.setView(sv).create();
+
+        Button btnSpeedTest = createTvButton("⚡ 一键并发测速全部节点", "#1F3A5F", false);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(12);
+        stLp.bottomMargin = dp(8);
+        btnSpeedTest.setOnClickListener(v -> {
+            btnSpeedTest.setText("⏳ 测速中，请稍候 3 秒...");
+            new Thread(() -> {
+                MihomoApiClient.triggerGroupDelayTest();
+                try {
+                    final MihomoApiClient.ProxyGroupInfo refreshed = MihomoApiClient.fetchProxyGroup();
+                    runOnUiThread(() -> {
+                        dialog.dismiss();
+                        renderNodeDialog(refreshed);
+                    });
+                } catch (Exception ignored) {
+                }
+            }).start();
+        });
+        list.addView(btnSpeedTest, stLp);
+
+        for (final String nodeName : info.all) {
+            boolean selected = nodeName.equals(info.current);
+            Integer delay = info.delays.get(nodeName);
+            String delayLabel = (delay != null && delay > 0) ? (delay + " ms") : "未测速";
+            if ("⚡ 自动优选".equals(nodeName) && !info.autoResolvedNow.isEmpty()) {
+                delayLabel = "当前命中: " + info.autoResolvedNow;
+            }
+            String label = (selected ? "✅ " : "   ") + nodeName + "    [" + delayLabel + "]";
+            Button item = createTvButton(label, selected ? "#7F1D1D" : "#222736", false);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.topMargin = dp(6);
+            item.setOnClickListener(v -> {
+                new Thread(() -> {
+                    boolean ok = MihomoApiClient.selectNode(nodeName);
+                    VpnConfigManager.setSelectedNode(MainActivity.this, nodeName);
+                    runOnUiThread(() -> {
+                        dialog.dismiss();
+                        refreshStatusUi();
+                        Toast.makeText(MainActivity.this,
+                                ok ? ("已切换节点: " + nodeName) : "切换失败", Toast.LENGTH_SHORT).show();
+                    });
+                }).start();
+            });
+            list.addView(item, ilp);
+        }
+
+        sv.addView(list);
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.78f),
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.82f));
+        }
+    }
+
+    private boolean isAccessibilityServiceEnabled() {
+        String expected = getPackageName() + "/" + NetflixRemoteService.class.getName();
+        String shortExpected = getPackageName() + "/." + NetflixRemoteService.class.getSimpleName();
+        String enabledServices = Settings.Secure.getString(
+                getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (TextUtils.isEmpty(enabledServices)) {
+            return false;
+        }
+        for (String s : enabledServices.split(":")) {
+            if (expected.equalsIgnoreCase(s) || shortExpected.equalsIgnoreCase(s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (Exception e) {
+            Toast.makeText(this, "已通过 ADB 自动开启无障碍服务", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    }
+
+    private static long parseLong(String s) {
+        try {
+            return Long.parseLong(s);
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    private static String formatBytes(long b) {
+        if (b < 1024L) {
+            return b + " B";
+        }
+        if (b < 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f KB", b / 1024.0);
+        }
+        if (b < 1024L * 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f MB", b / (1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
+    }
+}

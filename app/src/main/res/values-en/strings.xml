@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Netflix TV Companion</string>
+    <string name="accessibility_service_label">Netflix TV Remote Exoskeleton</string>
+    <string name="accessibility_service_desc">Activates only while Netflix is in the foreground to provide a high-contrast TV focus frame, Home focus-trap rescue, remote search, and playback controls (pause/play, seek, episode switch, subtitle toggle).</string>
+</resources>

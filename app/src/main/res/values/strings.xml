@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Netflix TV 伴侣</string>
+    <string name="accessibility_service_label">Netflix TV 遥控器外骨骼</string>
+    <string name="accessibility_service_desc">仅在 Netflix 前台运行时接管电视遥控器，提供醒目荧光黄焦点框、主页防焦点卡死、遥控器搜片、以及播放页快进退/切集/一键切换字幕等完整大屏控制，不影响其他应用。</string>
+</resources>
