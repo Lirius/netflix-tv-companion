@@ -34,6 +34,7 @@ It pairs the **untouched official Netflix mobile/tablet client (`com.netflix.med
 - **Dynamic `FLAG_KEEP_SCREEN_ON`**: Holds screen awake automatically while Netflix is in the foreground (preventing 5-minute screensavers from hijacking the hardware video decoder) and releases it immediately upon exit.
 - **Customizable TV Remote Keybindings**: Open **"🎮 自定义遥控快捷键"** on your TV to capture any idle hardware remote key (or pick presets like `INFO`, `GUIDE`, `CAPTIONS`, `PROG_RED`, `BOOKMARK`) for the Action Key & optional dedicated Search Key—compatible with Xiaomi/Dangbei/TCL ROMs that hijack the Menu key.
 - **Built-in "Are you still watching?" (`Interrupter`) Control**: Automatically detects Netflix's `继续观看 / 从头播放 / 停止播放` prompt inside the player—press **OK** to immediately resume, or use **Up/Down + OK** with the golden highlight box to pick any option.
+- **Android 9 `DEAD` Accessibility Self-Healing**: Detects when Android 9 leaves `AccessibilityService` stuck in `DEAD` zombie state after STR standby / LMK kills and automatically rebinds it on wake/watchdog (preserving OEM services such as XGIMI voice) once `WRITE_SECURE_SETTINGS` is granted via ADB.
 
 ---
 

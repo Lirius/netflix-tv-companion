@@ -459,13 +459,23 @@ public class MainActivity extends Activity {
                 + "\n分流白名单: " + whitelistStatus + "    |    遥控功能键: " + actionKeyLabel);
 
         boolean accEnabled = isAccessibilityServiceEnabled();
+        boolean accAlive = !running || "true".equals(st.getProperty("acc_alive", "false"));
         String alwaysOnApp = Settings.Secure.getString(getContentResolver(), "always_on_vpn_app");
         boolean alwaysOn = getPackageName().equals(alwaysOnApp);
+
+        String accStatusText;
+        if (!accEnabled) {
+            accStatusText = "⚠️ 遥控器无障碍外骨骼: 未开启（请点下方无障碍权限）";
+        } else if (running && !accAlive) {
+            accStatusText = "⚠️ 遥控器无障碍外骨骼: 已掉线(DEAD态)，正在自愈或点下方重连";
+        } else {
+            accStatusText = "🎮 遥控器无障碍外骨骼: 已激活";
+        }
 
         tvGuardStatus.setText(
                 (alwaysOn ? "🛡️ 系统 Always-On 免死监护: 已激活" : "⚠️ 系统 Always-On 免死监护: 待开启或通过 ADB 激活")
                         + "    |    "
-                        + (accEnabled ? "🎮 遥控器无障碍外骨骼: 已激活" : "⚠️ 遥控器无障碍外骨骼: 未开启（请点下方无障碍权限）")
+                        + accStatusText
         );
 
         btnAllowedApps.setText("📺 分应用白名单 (" + installedAllowedCount + ")");
@@ -1434,6 +1444,22 @@ public class MainActivity extends Activity {
     }
 
     private void openAccessibilitySettings() {
+        if (isAccessibilityServiceEnabled()
+                && checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) {
+            Intent svc = new Intent(this, Z7xVpnService.class);
+            svc.setAction(Z7xVpnService.ACTION_HEAL_ACC);
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+                Toast.makeText(this, "🔄 正在自动重连遥控器无障碍外骨骼...", Toast.LENGTH_SHORT).show();
+                handler.postDelayed(this::refreshStatusUi, 1600L);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
         } catch (Exception e) {

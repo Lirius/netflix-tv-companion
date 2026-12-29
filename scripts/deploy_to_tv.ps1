@@ -102,6 +102,8 @@ if ([string]::IsNullOrWhiteSpace($curAcc) -or $curAcc -eq "null") {
     $newAcc = if ($others) { "${others}:${ourAcc}" } else { $ourAcc }
 }
 
+& $adb -s $Device shell "pm grant com.z7x.netflixcompanion android.permission.WRITE_SECURE_SETTINGS"
+
 if ($baseAcc) {
     & $adb -s $Device shell "settings put secure enabled_accessibility_services $baseAcc; settings put secure accessibility_enabled 0; sleep 1; settings put secure enabled_accessibility_services $newAcc; settings put secure accessibility_enabled 1"
 } else {

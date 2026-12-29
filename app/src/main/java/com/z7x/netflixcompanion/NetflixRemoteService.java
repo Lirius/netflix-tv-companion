@@ -68,6 +68,12 @@ public class NetflixRemoteService extends AccessibilityService {
     public static final int MODE_SUBTITLE_OVERLAY = 3;
     public static final int MODE_PLAYER_PROMPT = 4;
 
+    private static volatile boolean serviceConnected = false;
+
+    public static boolean isServiceAlive() {
+        return serviceConnected;
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
     private AudioManager audioManager;
@@ -182,6 +188,7 @@ public class NetflixRemoteService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        serviceConnected = true;
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         updateScreenMetrics();
@@ -284,6 +291,9 @@ public class NetflixRemoteService extends AccessibilityService {
             }
             updateScreenMetrics();
             syncRemoteKeyPrefs();
+            if (!overlayAdded) {
+                ensureOverlay();
+            }
         }
 
         if (netflixForeground) {
@@ -696,7 +706,14 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        serviceConnected = false;
+        return super.onUnbind(intent);
+    }
+
+    @Override
     public void onDestroy() {
+        serviceConnected = false;
         handler.removeCallbacksAndMessages(null);
         if (overlayAdded && windowManager != null && overlayView != null) {
             try {

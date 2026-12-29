@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -19,6 +20,8 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.Log;
 
 import java.io.File;
@@ -41,6 +44,7 @@ public class Z7xVpnService extends VpnService {
     public static final String ACTION_STOP = "com.z7x.netflixcompanion.VPN_STOP";
     public static final String ACTION_RELOAD = "com.z7x.netflixcompanion.VPN_RELOAD";
     public static final String ACTION_STR_WAKE = "com.z7x.netflixcompanion.VPN_STR_WAKE";
+    public static final String ACTION_HEAL_ACC = "com.z7x.netflixcompanion.VPN_HEAL_ACC";
 
     private static final String ACTION_XGIMI_STR_OFF = "xgimi.intent.action.STR_OFF";
     private static final String ACTION_XGIMI_STR_ON = "xgimi.intent.action.STR_ON";
@@ -49,6 +53,9 @@ public class Z7xVpnService extends VpnService {
     private static final int NOTIF_ID = 1001;
 
     private final Object lock = new Object();
+    private final Object accHealLock = new Object();
+    private final long serviceCreatedAt = System.currentTimeMillis();
+    private volatile long lastAccHealAt = 0L;
     private volatile boolean active = false;
     private volatile boolean sleepingInStr = false;
     private volatile long lastWakeFlushAt = 0L;
@@ -82,6 +89,11 @@ public class Z7xVpnService extends VpnService {
         if (ACTION_STR_WAKE.equals(action)) {
             ensureForegroundNotification("Netflix 极简分应用隧道已从待机唤醒");
             triggerStrWakeFlushAsync("STR_ON intent");
+            return START_STICKY;
+        }
+        if (ACTION_HEAL_ACC.equals(action)) {
+            ensureForegroundNotification("Netflix 极简分应用隧道运行中");
+            new Thread(() -> maybeSelfHealAccessibility("manual-heal", true), "z7x-acc-heal").start();
             return START_STICKY;
         }
         ensureForegroundNotification("Netflix 极简分应用隧道运行中");
@@ -212,6 +224,7 @@ public class Z7xVpnService extends VpnService {
             Log.i(TAG, "STR wake (" + reason + "): flushing stale overnight sockets & refreshing best node");
             MihomoApiClient.closeAllConnections(Z7xVpnService.this);
             MihomoApiClient.triggerGroupDelayTest(Z7xVpnService.this);
+            maybeSelfHealAccessibility("str-wake:" + reason, false);
             writeStatus(true, "运行中");
         }, "z7x-str-wake").start();
     }
@@ -329,7 +342,16 @@ public class Z7xVpnService extends VpnService {
                 active = true;
                 writeStatus(true, "运行中");
                 startWatchdogLocked();
-                Log.i(TAG, "Z7X Per-App VPN started cleanly (allowedApps=" + allowedCount + ")");
+                Log.i(TAG, "Z7x Per-App VPN started cleanly (allowedApps=" + allowedCount + ")");
+                // Give normal boot binding 2.5s first; if Android 9 left NetflixRemoteService DEAD, self-heal it
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(2500L);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                    maybeSelfHealAccessibility("vpn-started", false);
+                }, "z7x-acc-check").start();
             } catch (Exception e) {
                 Log.e(TAG, "Failed starting tunnel", e);
                 stopTunnelInternal();
@@ -427,6 +449,7 @@ public class Z7xVpnService extends VpnService {
                         }
                         writeStatus(active && isMihomoAlive() && TProxyService.TProxyIsRunning(), "运行中");
                     }
+                    maybeSelfHealAccessibility("watchdog", false);
                 } catch (InterruptedException e) {
                     break;
                 } catch (Exception e) {
@@ -527,6 +550,7 @@ public class Z7xVpnService extends VpnService {
         p.setProperty("running", Boolean.toString(running));
         p.setProperty("message", message == null ? "" : message);
         p.setProperty("updated_at", Long.toString(System.currentTimeMillis()));
+        p.setProperty("acc_alive", Boolean.toString(NetflixRemoteService.isServiceAlive()));
         p.setProperty("applied_allowed_count", Integer.toString(running ? appliedAllowedCount : 0));
         p.setProperty("applied_allowed_sig", running ? appliedAllowedSig : "");
         if (lastRollbackTs > 0L && !lastRollbackNotice.isEmpty()) {
@@ -560,6 +584,117 @@ public class Z7xVpnService extends VpnService {
             }
         }
         VpnConfigManager.saveProps(VpnConfigManager.getStatusFile(this), p);
+    }
+
+    /**
+     * Self-heals Android 9's notorious AccessibilityManagerService `DEAD` zombie connection bug:
+     * when `:vpn` is killed during STR standby or LMK and respawned by Always-On VPN, Android 9
+     * leaves `NetflixRemoteService` listed in `enabled_accessibility_services` yet stuck in `DEAD`
+     * state without rebinding. If `WRITE_SECURE_SETTINGS` was granted once via ADB, toggle ONLY our
+     * own component entry (preserving OEM services like `com.xgimi.duertts`) to trigger an instant rebind.
+     */
+    private void maybeSelfHealAccessibility(String reason, boolean forceNow) {
+        if (NetflixRemoteService.isServiceAlive()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!forceNow && (now - serviceCreatedAt < 2500L)) {
+            return;
+        }
+        long cooldown = forceNow ? 3000L : 15_000L;
+        if (now - lastAccHealAt < cooldown) {
+            return;
+        }
+        if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+
+        synchronized (accHealLock) {
+            if (NetflixRemoteService.isServiceAlive()) {
+                return;
+            }
+            long curNow = System.currentTimeMillis();
+            if (curNow - lastAccHealAt < cooldown) {
+                return;
+            }
+            ContentResolver cr = getContentResolver();
+            int accEnabledFlag = 0;
+            try {
+                accEnabledFlag = Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0);
+            } catch (Throwable ignored) {
+            }
+            String currentList = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            String fullComp = getPackageName() + "/" + NetflixRemoteService.class.getName();
+            String shortComp = getPackageName() + "/." + NetflixRemoteService.class.getSimpleName();
+            if (accEnabledFlag != 1 || TextUtils.isEmpty(currentList)) {
+                // Never forcibly enable accessibility if the user intentionally turned it off
+                return;
+            }
+
+            boolean oursListed = false;
+            StringBuilder others = new StringBuilder();
+            for (String entry : currentList.split(":")) {
+                String trimmed = entry.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                if (fullComp.equalsIgnoreCase(trimmed) || shortComp.equalsIgnoreCase(trimmed)) {
+                    oursListed = true;
+                } else {
+                    if (others.length() > 0) {
+                        others.append(':');
+                    }
+                    others.append(trimmed);
+                }
+            }
+            if (!oursListed) {
+                return;
+            }
+
+            lastAccHealAt = curNow;
+            Log.w(TAG, "Detected DEAD AccessibilityService (" + reason + "); self-healing rebind while preserving other services");
+            try {
+                String withoutOurs = others.toString();
+                if (withoutOurs.isEmpty()) {
+                    Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "");
+                    Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0);
+                } else {
+                    Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, withoutOurs);
+                }
+                Thread.sleep(450L);
+
+                // Re-read in case another service updated the list during the 450ms window
+                String refreshed = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                StringBuilder rebuilt = new StringBuilder();
+                if (!TextUtils.isEmpty(refreshed)) {
+                    for (String entry : refreshed.split(":")) {
+                        String trimmed = entry.trim();
+                        if (!trimmed.isEmpty()
+                                && !fullComp.equalsIgnoreCase(trimmed)
+                                && !shortComp.equalsIgnoreCase(trimmed)) {
+                            if (rebuilt.length() > 0) {
+                                rebuilt.append(':');
+                            }
+                            rebuilt.append(trimmed);
+                        }
+                    }
+                }
+                if (rebuilt.length() > 0) {
+                    rebuilt.append(':');
+                }
+                rebuilt.append(fullComp);
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rebuilt.toString());
+                Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+
+                Thread.sleep(900L);
+                Log.i(TAG, "Accessibility self-heal completed (" + reason + "): alive=" + NetflixRemoteService.isServiceAlive());
+                if (active) {
+                    writeStatus(true, "运行中");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Accessibility self-heal failed", t);
+            }
+        }
     }
 
     private void acquireLocks() {
