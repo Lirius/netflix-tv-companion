@@ -69,6 +69,21 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- ~3MB passive LMK resurrection guardian (0 events, 0% CPU socket EOF watcher) for 2GB RAM TVs/projectors -->
+        <service
+            android:name=".NetflixKeepAliveService"
+            android:exported="true"
+            android:label="@string/keepalive_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:process=":guard">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/keepalive_accessibility_config" />
+        </service>
+
         <receiver
             android:name=".BootReceiver"
             android:directBootAware="true"

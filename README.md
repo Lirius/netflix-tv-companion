@@ -19,22 +19,22 @@ It pairs the **untouched official Netflix mobile/tablet client (`com.netflix.med
 
 ### 1. Ultra-Lightweight Per-App Proxy Tunnel (~25–33 MB RAM) / 极简分应用内置代理
 - **Zero-ADB Phone QR/Web Config Onboarding**: Open **"📱 手机扫码传节点"** on your TV to launch an ephemeral, session-token-authenticated LAN upload page with an on-screen QR code—scan with any phone to paste a Clash subscription URL or upload a `.yaml` file directly without needing a PC or ADB.
-- **Visual Per-App Proxy Whitelist**: Open **"📺 分应用白名单"** on your TV to visually check/uncheck which installed apps (Netflix, Netflix TV, YouTube, SmartTube, Disney+, Spotify, Max, Prime Video, or any user app) route through the tunnel while keeping domestic apps 100% direct.
+- **Visual Per-App Proxy Whitelist**: Open **"📺 分应用白名单"** on your TV to visually check/uncheck which installed apps (Netflix, Netflix TV, YouTube, TizenTube Cobalt, SmartTube, Disney+, Spotify, Max, Prime Video, or any user app) route through the tunnel while keeping domestic apps 100% direct.
 - **Kernel-Level Per-App Split Routing**: Uses `VpnService.Builder.addAllowedApplication()` so all unselected domestic apps, launcher, and system traffic stay 100% direct at the Linux kernel level.
 - **Anti-Deadlock `hev-socks5-tunnel v2.18.0` + `mtu: 1500`**:
   - Zero Android 10+ ELF TLS reloc-17 crashes on 32-bit Android 9 (API 28) devices.
   - Pre-`2.19.0` (no 65 KB jumbo GSO/TSO writes), eliminating `/dev/net/tun` `ENOBUFS` 100% kernel CPU spin freezes under 2 GB RAM page fragmentation.
   - Built-in `mapdns` (`10.233.233.2 -> 198.18.0.0/15`) forwards domains straight to remote nodes with zero local GeoIP/GeoSite memory bloat.
-- **Memory-Capped `mihomo` Core**: Runs with `GOMEMLIMIT=44MiB`, `GOGC=60`, blocking QUIC UDP and IPv6 CDN fallback (`NETWORK,UDP,REJECT`, `DOMAIN-KEYWORD,ipv6-,REJECT`) for smooth IPv4 TCP streaming across `vless` (Reality), `hysteria2`, `trojan`, `vmess`, `ss`, etc.
+- **Memory-Capped `mihomo` Core & Zero-Bloat UI Release**: Runs `mihomo` with `GOMEMLIMIT=22MiB`, `GOGC=35` (blocking QUIC UDP and IPv6 CDN fallback via `NETWORK,UDP,REJECT`, `DOMAIN-KEYWORD,ipv6-,REJECT`) and immediately releases the ~45 MB UI process after launching Netflix—saving ~65 MB RAM during 1080p trailer bursts on 2 GB projectors.
 - **Always-On + Suspend-to-RAM (STR) Wake Recovery**: Combines foreground service priority, watchdog auto-respawn, Android `always_on_vpn_app`, and `SCREEN_OFF / SCREEN_ON / xgimi.intent.action.STR_ON` + Wi-Fi reconnect hooks to automatically flush stale overnight sockets (`DELETE /connections`) after daily projector standby.
 
 ### 2. Zero-Lag TV Remote Control Exoskeleton / 电视遥控器无障碍外骨骼
-- **High-Contrast Neon-Gold TV Focus Frame (`#FFD600`)**: Tracks Jetpack Compose deep focus nodes (`PinotUIEntity`, buttons, episode rows) with zero background polling—wrapping every focused poster and button in a crisp golden border clearly visible on a 100-inch wall.
-- **Home Focus-Trap Auto-Rescue**: Automatically fixes Netflix `9.x`'s overlapping `ComposeView` bug where pressing Back from a show's Details page traps D-pad focus between the top filter bar and bottom navigation bar.
+- **High-Contrast Neon-Gold TV Focus Frame (`#FFD600`)**: Multi-window (`TYPE_APPLICATION`), deep R8-obfuscation-proof Jetpack Compose focus discovery (`PinotUIEntity`, billboard CTAs, episode rows) with zero background polling—immune to transient Toasts or projector OSD overlays.
+- **Home & Genre Sub-Page Focus-Trap Auto-Rescue**: Deterministically fixes Netflix `9.x`'s sibling-`ComposeView` focus trap across **Home (`content_bar_chip_*`)**, **TV Shows / Movies sub-pages (`categories_selector_chip`)**, **Bottom Navigation (`tab_bar_item_*`)**, and **Show Details -> Back** transitions, snapping focus straight back onto middle-band posters.
 - **Dynamic `FLAG_KEEP_SCREEN_ON`**: Holds screen awake automatically while Netflix is in the foreground (preventing 5-minute screensavers from hijacking the hardware video decoder) and releases it immediately upon exit.
 - **Customizable TV Remote Keybindings**: Open **"🎮 自定义遥控快捷键"** on your TV to capture any idle hardware remote key (or pick presets like `INFO`, `GUIDE`, `CAPTIONS`, `PROG_RED`, `BOOKMARK`) for the Action Key & optional dedicated Search Key—compatible with Xiaomi/Dangbei/TCL ROMs that hijack the Menu key.
 - **Built-in "Are you still watching?" (`Interrupter`) Control**: Automatically detects Netflix's `继续观看 / 从头播放 / 停止播放` prompt inside the player—press **OK** to immediately resume, or use **Up/Down + OK** with the golden highlight box to pick any option.
-- **Android 9 `DEAD` Accessibility Self-Healing**: Detects when Android 9 leaves `AccessibilityService` stuck in `DEAD` zombie state after STR standby / LMK kills and automatically rebinds it on wake/watchdog (preserving OEM services such as XGIMI voice) once `WRITE_SECURE_SETTINGS` is granted via ADB.
+- **Android 9 `DEAD` Accessibility & 2 GB LMK Self-Resurrection (`:guard`)**: Pairs `Z7xVpnService` STR wake self-healing with an ultra-tiny (~3 MB, 0% CPU abstract-socket EOF watcher) `:guard` service (`NetflixKeepAliveService`)—if heavy 1080p trailer playback on a 2 GB projector triggers kernel LMK and OEM autostart blocks `START_STICKY`, `:guard` automatically resurrects both the Neon-Gold focus frame and `mihomo` tunnel within ~1.5 seconds once `WRITE_SECURE_SETTINGS` is granted via ADB.
 
 ---
 

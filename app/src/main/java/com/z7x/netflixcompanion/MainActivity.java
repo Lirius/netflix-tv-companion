@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
     private Button btnOpenNetflix;
 
     private boolean pendingLaunchNetflixAfterVpn = false;
+    private boolean releaseUiProcessOnDestroy = false;
     private LanConfigServer activeLanServer;
     private AlertDialog activeQrDialog;
     private String cachedDesiredAllowedSig = null;
@@ -147,6 +148,11 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         dismissQrDialogAndStopServer();
         super.onDestroy();
+        if (releaseUiProcessOnDestroy) {
+            // All background tunnel & accessibility work lives in `:vpn`; releasing the idle UI process
+            // frees ~45 MB PSS on 2 GB projectors so MStar lmkd never starves during Netflix trailer bursts.
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
     }
 
     private void dismissQrDialogAndStopServer() {
@@ -171,14 +177,26 @@ public class MainActivity extends Activity {
         if (intent == null) {
             return;
         }
+        boolean reloadOnly = false;
         if (intent.getBooleanExtra(EXTRA_RELOAD_VPN, false)) {
             intent.removeExtra(EXTRA_RELOAD_VPN);
             ensureVpnRunning(true);
+            reloadOnly = true;
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_SEARCH, false)) {
             intent.removeExtra(EXTRA_OPEN_SEARCH);
+            reloadOnly = false;
             handler.postDelayed(this::showTvSearchDialog, 180L);
         }
+        if (reloadOnly && VpnService.prepare(this) == null) {
+            // Headless reload via ADB/deploy script: allow startForegroundService IPC to dispatch, then free UI RAM
+            handler.postDelayed(this::finishAndReleaseUiProcess, 600L);
+        }
+    }
+
+    private void finishAndReleaseUiProcess() {
+        releaseUiProcessOnDestroy = true;
+        finish();
     }
 
     private View buildRootLayout() {
@@ -537,7 +555,7 @@ public class MainActivity extends Activity {
         if (launch != null) {
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(launch);
-            finish();
+            finishAndReleaseUiProcess();
         } else {
             Toast.makeText(this, "未找到已安装的 Netflix 客户端", Toast.LENGTH_LONG).show();
         }
@@ -561,7 +579,7 @@ public class MainActivity extends Activity {
             intent.setPackage(VpnConfigManager.NETFLIX_PKG);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(intent);
-            finish();
+            finishAndReleaseUiProcess();
         } catch (Exception e) {
             Toast.makeText(this, "调起 Netflix DeepLink 失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -582,7 +600,7 @@ public class MainActivity extends Activity {
             searchIntent.putExtra(SearchManager.QUERY, q);
             searchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(searchIntent);
-            finish();
+            finishAndReleaseUiProcess();
         } catch (Exception e) {
             // Fallback: launch Netflix normally; AccessibilityService will auto-click Search & fill text
             launchNetflixHome();

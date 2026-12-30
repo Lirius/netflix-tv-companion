@@ -45,6 +45,8 @@ public final class VpnConfigManager {
             NETFLIX_TV_PKG,
             YOUTUBE_PKG,
             YOUTUBE_TV_PKG,
+            "io.gh.reisxd.tizentube.cobalt",
+            "org.smarttube.stable",
             "com.teamsmart.videomanager.tv",
             "com.liskovsoft.smarttubetv.beta",
             "com.disney.disneyplus",

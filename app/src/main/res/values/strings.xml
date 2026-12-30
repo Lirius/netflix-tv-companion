@@ -3,4 +3,6 @@
     <string name="app_name">Netflix TV 伴侣</string>
     <string name="accessibility_service_label">Netflix TV 遥控器外骨骼</string>
     <string name="accessibility_service_desc">仅在 Netflix 前台运行时接管电视遥控器，提供醒目荧光黄焦点框、主页防焦点卡死、遥控器搜片、以及播放页快进退/切集/一键切换字幕等完整大屏控制，不影响其他应用。</string>
+    <string name="keepalive_service_label">Netflix TV 伴侣防杀守护</string>
+    <string name="keepalive_service_desc">零事件、约 3MB 超轻量守护服务：当 2GB 内存投影仪播放高清预告片触发系统内存回收时，1 秒内自动重绑恢复遥控焦点框与分流隧道。</string>
 </resources>

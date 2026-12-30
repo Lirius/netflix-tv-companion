@@ -92,12 +92,12 @@ Start-Sleep -Seconds 3
 
 # Preserve any existing enabled accessibility services and force a clean unbind -> sleep 1 -> rebind
 $curAcc = (& $adb -s $Device shell "settings get secure enabled_accessibility_services").Trim()
-$ourAcc = "com.z7x.netflixcompanion/com.z7x.netflixcompanion.NetflixRemoteService"
+$ourAcc = "com.z7x.netflixcompanion/com.z7x.netflixcompanion.NetflixRemoteService:com.z7x.netflixcompanion/com.z7x.netflixcompanion.NetflixKeepAliveService"
 if ([string]::IsNullOrWhiteSpace($curAcc) -or $curAcc -eq "null") {
     $baseAcc = ""
     $newAcc = $ourAcc
 } else {
-    $others = ($curAcc -split ":" | Where-Object { $_ -and ($_ -notmatch "NetflixRemoteService") }) -join ":"
+    $others = ($curAcc -split ":" | Where-Object { $_ -and ($_ -notmatch "com\.z7x\.netflixcompanion") }) -join ":"
     $baseAcc = $others
     $newAcc = if ($others) { "${others}:${ourAcc}" } else { $ourAcc }
 }

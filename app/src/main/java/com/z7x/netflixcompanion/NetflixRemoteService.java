@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -12,9 +13,14 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.media.AudioManager;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.VpnService;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.StructStat;
@@ -24,40 +30,32 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * TV Remote Exoskeleton for XGIMI Z7X (Android 9 / 2GB RAM + Netflix 9.96.1).
+ * TV Remote Exoskeleton for Non-Certified Android TVs & Projectors (Android 8–14 + Netflix 9.x).
  *
- * Modes:
- * 1) MODE_NATIVE_FOCUS (default in Browsing):
- *    - Tracks Netflix native D-pad focus and wraps it in a vivid Neon-Gold (#FFD600) Focus Frame.
- *    - Rescues Android FocusFinder trap on Home (where Top content_bar_chip_* and Bottom tab_bar_item_*
- *      sibling ComposeViews jump over the overlapping [0,0][1920,1080] lolomo_scrollable_column posters):
- *      pressing UP from Bottom Bar or DOWN from Top Bar (and returning via Back from Details) routes
- *      focus straight into the visible PinotUIEntity poster grid via ACTION_FOCUS.
- *    - Short Menu toggles MODE_NATIVE_FOCUS <-> MODE_FREE_CURSOR.
- * 2) MODE_FREE_CURSOR (optional free pointer in Browsing or fallback in Player):
- *    - Smooth accelerated D-pad bullseye cursor + edge auto-scroll; OK taps.
- * 3) MODE_PLAYBACK (auto-enabled on PlayerActivity):
- *    - Volume +/- -> native XGIMI volume
- *    - OK -> instant Play/Pause via MediaSession (or confirms "Continue Watching" on Interrupter)
- *    - Left / Right -> Rewind 10s / Fast-Forward 10s
- *    - Up / Down -> Previous Episode / Next Episode
- *    - Short Menu -> Open Audio & Subtitles picker (MODE_SUBTITLE_OVERLAY), or fallback to Free Cursor
- *      if a non-standard player overlay is blocking the OSD
- *    - Long Menu -> Companion TV Search
- * 4) MODE_PLAYER_PROMPT (auto-enabled when "Are you still watching?" Interrupter or PostPlay prompt appears):
- *    - Highlights prompt buttons (继续观看 / 从头播放 / 停止播放) with the Neon-Gold Focus Frame;
- *      D-pad steps between buttons, OK clicks the highlighted button and resumes playback cleanly.
- * 5) MODE_SUBTITLE_OVERLAY (active while Audio & Subtitles sheet is open):
- *    - Movable Neon-Gold bullseye cursor pre-positioned on the right-hand Subtitles column;
- *      Short Menu again clicks "应用 (Apply)" and returns to MODE_PLAYBACK.
+ * Key architectural invariants:
+ * 1) Multi-window foreground truth (`TYPE_APPLICATION` via `getWindows()`):
+ *    Transient system overlays, Toasts (`android`), or projector OSDs (`com.xgimi.*`) NEVER
+ *    flip `netflixForeground` to false or erase the Neon-Gold highlight frame.
+ * 2) Deep, obfuscation-proof Jetpack Compose focus discovery (`MAX_TREE_DEPTH = 32`,
+ *    `FOCUS_SEARCH_BUDGET = 1600`, `MAX_CHILDREN = 64`):
+ *    Handles R8-obfuscated `ComposeView` hosts (`o.aUI`) and large multi-row semantics trees
+ *    after repeated Show Details transitions without ever starving node budget.
+ * 3) Deterministic Top/Bottom Bar escape & Details->Back poster restoration:
+ *    Pressing UP from Bottom Bar (`tab_bar_item_*`), DOWN from Top Genre Chips (`content_bar_*`),
+ *    or returning via BACK from Show Details directly focuses the target middle-band poster/CTA
+ *    via `ACTION_FOCUS` (with verified cross-ComposeView micro-swipe + re-focus fallback if needed),
+ *    preserving a visible, actionable Neon-Gold highlight frame at all times.
  */
 public class NetflixRemoteService extends AccessibilityService {
     private static final String NETFLIX_PKG = VpnConfigManager.NETFLIX_PKG;
@@ -68,18 +66,83 @@ public class NetflixRemoteService extends AccessibilityService {
     public static final int MODE_SUBTITLE_OVERLAY = 3;
     public static final int MODE_PLAYER_PROMPT = 4;
 
+    private static final int MAX_TREE_DEPTH = 32;
+    private static final int MAX_CHILDREN_PER_NODE = 64;
+    private static final int FOCUS_SEARCH_BUDGET = 1600;
+
+    private static final int RESCUE_FROM_BOTTOM_BAR = 1;
+    private static final int RESCUE_FROM_TOP_BAR = 2;
+    private static final int RESCUE_RETURN_FROM_DETAILS = 3;
+    private static final int RESCUE_LOST_FOCUS = 4;
+
+    private static final int ZONE_MIDDLE = 0;
+    private static final int ZONE_TOP_BAR = 1;
+    private static final int ZONE_BOTTOM_BAR = 2;
+
     private static volatile boolean serviceConnected = false;
+    private static final Object LIVENESS_LOCK = new Object();
+    private static LocalServerSocket livenessServerSocket = null;
+    private static final List<LocalSocket> heldLivenessClients = new ArrayList<>();
 
     public static boolean isServiceAlive() {
         return serviceConnected;
     }
 
+    private static void ensureLivenessSocketServerStarted() {
+        synchronized (LIVENESS_LOCK) {
+            if (livenessServerSocket != null) {
+                return;
+            }
+            try {
+                final LocalServerSocket server = new LocalServerSocket(NetflixKeepAliveService.getLivenessSocketName());
+                livenessServerSocket = server;
+                final int myUid = Process.myUid();
+                Thread t = new Thread(() -> {
+                    while (true) {
+                        try {
+                            LocalSocket client = server.accept();
+                            if (client == null) {
+                                continue;
+                            }
+                            if (client.getPeerCredentials().getUid() != myUid) {
+                                client.close();
+                                continue;
+                            }
+                            synchronized (LIVENESS_LOCK) {
+                                heldLivenessClients.add(client);
+                                while (heldLivenessClients.size() > 4) {
+                                    LocalSocket old = heldLivenessClients.remove(0);
+                                    try {
+                                        old.close();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        } catch (Throwable e) {
+                            break;
+                        }
+                    }
+                }, "z7x-vpn-liveness");
+                t.setDaemon(true);
+                t.start();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService diagIoExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "nf-remote-diag");
+        t.setDaemon(true);
+        return t;
+    });
+
     private WindowManager windowManager;
     private AudioManager audioManager;
     private OverlayView overlayView;
     private WindowManager.LayoutParams overlayParams;
     private boolean overlayAdded = false;
+    private boolean debugTelemetryEnabled = false;
 
     private volatile boolean netflixForeground = false;
     private boolean inPlayerActivity = false;
@@ -91,6 +154,29 @@ public class NetflixRemoteService extends AccessibilityService {
     // Native Focus Frame bounds (snaps dynamically around focused Netflix poster/button)
     private final RectF nativeFocusRect = new RectF();
     private boolean hasNativeFocus = false;
+    // True when nativeFocusRect represents a fallback target card while Compose is momentarily in Touch Mode
+    private boolean usingFallbackHighlightTarget = false;
+
+    // Remembers the last focused poster/CTA on the Lolomo poster grid before opening Show Details
+    private final Rect lastMiddleContentRect = new Rect();
+    private boolean hasLastMiddleContentRect = false;
+
+    private int lastKnownFocusZone = ZONE_MIDDLE;
+    private int lastKnownFocusCenterX = 960;
+    private long lastZoneUpdatedAt = 0L;
+    private long rescueCooldownUntil = 0L;
+    private boolean wasOnNonLolomoScreen = false;
+    private int lastDpadDirectionKey = 0;
+    private long lastDpadPressAt = 0L;
+    private boolean awaitingBackFromDetails = false;
+    private long backPressedAt = 0L;
+
+    // Diagnostic telemetry fields (flushed asynchronously off the UI thread)
+    private String diagFocusId = "";
+    private String diagFocusCls = "";
+    private String diagLastEvent = "init";
+    private String diagLastRescue = "none";
+    private int diagNetflixWinCount = 0;
 
     // Player Prompt ("还在吗？" Interrupter / PostPlay / Error dialog) selection state
     private final List<Rect> promptButtonRects = new ArrayList<>();
@@ -121,9 +207,13 @@ public class NetflixRemoteService extends AccessibilityService {
 
     private boolean nativeDpadHeld = false;
     private int suppressedBarRescueKey = 0;
-    private boolean suppressedBarRescueUp = false;
-    private final Runnable refreshNativeFocusTask = this::syncNativeFocusedNode;
-    private final Runnable rescueHomeTabFocusTask = this::rescueHomeFocusIfTrappedOnTabBar;
+    private int suppressedBarRescueMode = 0;
+    private int suppressedBarAnchorX = 960;
+
+    private final Runnable refreshNativeFocusTask = () -> syncNativeFocusedNode(false);
+    private final Runnable refreshAndWakeFocusTask = () -> syncNativeFocusedNode(true);
+    private final Runnable postBackRescueTask = this::handlePostBackFocusSettlement;
+    private final Runnable flushDiagTask = this::flushDiagnosticsAsync;
 
     private final Runnable nativeHoldSyncTicker = new Runnable() {
         @Override
@@ -131,7 +221,7 @@ public class NetflixRemoteService extends AccessibilityService {
             if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS || !nativeDpadHeld) {
                 return;
             }
-            syncNativeFocusedNode();
+            syncNativeFocusedNode(false);
             handler.postDelayed(this, 110L);
         }
     };
@@ -189,34 +279,45 @@ public class NetflixRemoteService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         serviceConnected = true;
+        debugTelemetryEnabled = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         updateScreenMetrics();
         syncRemoteKeyPrefs();
         cursorX = screenW * 0.5f;
         cursorY = screenH * 0.5f;
+        ensureLivenessSocketServerStarted();
+        NetflixKeepAliveService.ensureGuardEnabledIfPermitted(this);
+        ensureVpnTunnelAliveInSameProcess();
         ensureOverlay();
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root != null) {
-            CharSequence pkg = root.getPackageName();
-            if (pkg != null && NETFLIX_PKG.equals(pkg.toString())) {
+
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        try {
+            if (!roots.isEmpty()) {
                 netflixForeground = true;
-                int[] budget = new int[]{40};
-                if (hasNodeIdBounded(root, "playerTappableContainerTestTag", 0, budget)
-                        || hasNodeIdBounded(root, "Interrupter", 0, new int[]{30})) {
+                AccessibilityNodeInfo topRoot = roots.get(0);
+                if (hasNodeIdBounded(topRoot, "playerTappableContainerTestTag", 0, new int[]{120})
+                        || hasNodeIdBounded(topRoot, "Interrupter", 0, new int[]{100})) {
                     inPlayerActivity = true;
                     currentMode = MODE_PLAYBACK;
                 } else {
+                    inPlayerActivity = false;
                     currentMode = MODE_NATIVE_FOCUS;
-                    scheduleNativeFocusSync();
+                    scheduleNativeFocusSync(true);
                 }
                 syncKeepScreenOn();
                 if (overlayView != null) {
+                    overlayView.setVisibility(View.VISIBLE);
                     overlayView.invalidate();
                 }
+            } else if (overlayView != null) {
+                overlayView.setVisibility(View.GONE);
             }
-            root.recycle();
+        } finally {
+            recycleAll(roots);
         }
+        diagLastEvent = "connected";
+        scheduleDiagFlush();
     }
 
     @Override
@@ -225,23 +326,45 @@ public class NetflixRemoteService extends AccessibilityService {
             return;
         }
         int type = event.getEventType();
+        CharSequence pkgCs = event.getPackageName();
+        String eventPkg = pkgCs != null ? pkgCs.toString() : "";
 
-        // O(1) single-node focus tracking whenever Netflix native D-pad focus moves
+        // Self-heal foreground state if Netflix emits TYPE_VIEW_FOCUSED while netflixForeground was false
         if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+            if (!netflixForeground && NETFLIX_PKG.equals(eventPkg)) {
+                String activeAppPkg = resolveActiveApplicationPackage(eventPkg, "");
+                if (NETFLIX_PKG.equals(activeAppPkg)) {
+                    enterNetflixForegroundState();
+                }
+            }
             if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS) {
                 return;
             }
             AccessibilityNodeInfo src = event.getSource();
             if (src != null) {
                 try {
-                    Rect r = new Rect();
-                    src.getBoundsInScreen(r);
-                    applyNativeFocusRectIfValid(r);
+                    // Only accept event.getSource() directly if it has no deeper focused semantics child
+                    AccessibilityNodeInfo deeper = findDeepestFocusedChild(src, 0, new int[]{400});
+                    if (deeper != null) {
+                        try {
+                            applyFocusedNode(deeper);
+                        } finally {
+                            deeper.recycle();
+                        }
+                    } else {
+                        Rect r = new Rect();
+                        src.getBoundsInScreen(r);
+                        CharSequence clsCs = src.getClassName();
+                        String cls = clsCs != null ? clsCs.toString() : "";
+                        if (!isHostContainer(src, r, cls)) {
+                            applyFocusedNode(src);
+                        }
+                    }
                 } finally {
                     src.recycle();
                 }
             }
-            scheduleNativeFocusSync();
+            scheduleNativeFocusSync(false);
             return;
         }
 
@@ -249,58 +372,47 @@ public class NetflixRemoteService extends AccessibilityService {
             return;
         }
 
-        CharSequence pkgCs = event.getPackageName();
-        if (pkgCs == null) {
-            return;
-        }
-        String pkg = pkgCs.toString();
         CharSequence clsCs = event.getClassName();
         String cls = clsCs != null ? clsCs.toString() : "";
 
-        if (pkg.isEmpty()
-                || "com.android.systemui".equals(pkg)
-                || pkg.contains("inputmethod")
-                || pkg.contains("keyboard")) {
+        // Ignore our own non-Activity/non-Dialog overlay notifications
+        if (getPackageName().equals(eventPkg) && !cls.contains("MainActivity") && !cls.contains("Dialog")) {
             return;
         }
-        // Ignore our own OverlayView notifications, but DO release Netflix key interception
-        // when Companion's own MainActivity or Search AlertDialog enters the foreground!
-        if (getPackageName().equals(pkg) && !cls.contains("MainActivity") && !cls.contains("Dialog")) {
+        // Ignore transient system / IME / Toast / XGIMI OSD windows unless the actual top TYPE_APPLICATION changed
+        if (isTransientNonAppEvent(eventPkg, cls)) {
             return;
         }
 
-        boolean nowNetflix = NETFLIX_PKG.equals(pkg);
+        String activeAppPkg = resolveActiveApplicationPackage(eventPkg, cls);
+        if (activeAppPkg.isEmpty()) {
+            return;
+        }
+
+        boolean nowNetflix = NETFLIX_PKG.equals(activeAppPkg);
         boolean enteringNetflix = nowNetflix && !netflixForeground;
+        diagLastEvent = "win:" + activeAppPkg + "/" + shorten(cls, 28);
+
         if (nowNetflix != netflixForeground) {
-            netflixForeground = nowNetflix;
-            heldDpadKey = 0;
-            nativeDpadHeld = false;
-            suppressedBarRescueKey = 0;
-            handler.removeCallbacks(menuLongPressTask);
-            handler.removeCallbacks(cursorMoveTicker);
-            handler.removeCallbacks(nativeHoldSyncTicker);
-            syncKeepScreenOn();
-            if (!netflixForeground) {
-                inPlayerActivity = false;
-                hasNativeFocus = false;
-                promptButtonRects.clear();
-                if (overlayView != null) {
-                    overlayView.invalidate();
-                }
+            if (nowNetflix) {
+                enterNetflixForegroundState();
+            } else {
+                leaveNetflixForegroundState();
+                scheduleDiagFlush();
                 return;
-            }
-            updateScreenMetrics();
-            syncRemoteKeyPrefs();
-            if (!overlayAdded) {
-                ensureOverlay();
             }
         }
 
         if (netflixForeground) {
-            if (isPlayerActivityClass(cls)) {
+            if (!overlayAdded) {
+                ensureOverlay();
+            }
+            if (NETFLIX_PKG.equals(eventPkg) && isPlayerActivityClass(cls)) {
                 if (!inPlayerActivity || enteringNetflix || currentMode == MODE_NATIVE_FOCUS || currentMode == MODE_FREE_CURSOR) {
                     inPlayerActivity = true;
                     hasNativeFocus = false;
+                    usingFallbackHighlightTarget = false;
+                    awaitingBackFromDetails = false;
                     promptButtonRects.clear();
                     currentMode = MODE_PLAYBACK;
                     heldDpadKey = 0;
@@ -309,18 +421,25 @@ public class NetflixRemoteService extends AccessibilityService {
                     handler.removeCallbacks(nativeHoldSyncTicker);
                     showHud("🎬 观影模式：OK暂停/播放 · 左右快进退 · 上/下切上集/下集 · 短按菜单换字幕");
                 }
-            } else if (isTopLevelNetflixScreenClass(cls)) {
-                if (inPlayerActivity || enteringNetflix
+            } else if (NETFLIX_PKG.equals(eventPkg)) {
+                // Whether a top-level Netflix Activity OR a Netflix Dialog/BottomSheet opened/closed:
+                // verify if we left PlayerActivity, and always re-sync focus!
+                boolean stillInPlayer = inPlayerActivity && isPlayerUiCurrentlyPresent();
+                if (!stillInPlayer && (inPlayerActivity || enteringNetflix
                         || currentMode == MODE_PLAYBACK
                         || currentMode == MODE_SUBTITLE_OVERLAY
-                        || currentMode == MODE_PLAYER_PROMPT) {
+                        || currentMode == MODE_PLAYER_PROMPT)) {
                     inPlayerActivity = false;
                     currentMode = MODE_NATIVE_FOCUS;
                     hasNativeFocus = false;
+                    usingFallbackHighlightTarget = false;
                     promptButtonRects.clear();
                     showHud("🟨 选片高亮框跟随已启用 (若遇死角按钮可短按【菜单键】切飞鼠 · 长按菜单搜片)");
                 }
-                scheduleNativeFocusSync();
+                if (currentMode == MODE_NATIVE_FOCUS) {
+                    // Schedule multi-step settlement sync (handles Dialog/Details sheet opening or closing!)
+                    scheduleTransitionFocusSettlement();
+                }
             }
 
             if (overlayView != null) {
@@ -331,111 +450,638 @@ public class NetflixRemoteService extends AccessibilityService {
             if (!pendingQuery.isEmpty()) {
                 handler.postDelayed(() -> injectSearchQueryBounded(pendingQuery), 550L);
             }
+            scheduleDiagFlush();
         }
     }
 
-    private void scheduleNativeFocusSync() {
+    private void enterNetflixForegroundState() {
+        netflixForeground = true;
+        heldDpadKey = 0;
+        nativeDpadHeld = false;
+        suppressedBarRescueKey = 0;
+        handler.removeCallbacks(menuLongPressTask);
+        handler.removeCallbacks(cursorMoveTicker);
+        handler.removeCallbacks(nativeHoldSyncTicker);
+        updateScreenMetrics();
+        syncRemoteKeyPrefs();
+        ensureVpnTunnelAliveInSameProcess();
+        if (!overlayAdded) {
+            ensureOverlay();
+        } else if (overlayView != null && overlayView.getVisibility() != View.VISIBLE) {
+            overlayView.setVisibility(View.VISIBLE);
+        }
+        syncKeepScreenOn();
+    }
+
+    private void leaveNetflixForegroundState() {
+        netflixForeground = false;
+        inPlayerActivity = false;
+        hasNativeFocus = false;
+        usingFallbackHighlightTarget = false;
+        awaitingBackFromDetails = false;
+        wasOnNonLolomoScreen = false;
+        heldDpadKey = 0;
+        nativeDpadHeld = false;
+        suppressedBarRescueKey = 0;
+        promptButtonRects.clear();
+        handler.removeCallbacks(menuLongPressTask);
+        handler.removeCallbacks(cursorMoveTicker);
+        handler.removeCallbacks(nativeHoldSyncTicker);
         handler.removeCallbacks(refreshNativeFocusTask);
-        handler.postDelayed(refreshNativeFocusTask, 60L);
-        handler.postDelayed(refreshNativeFocusTask, 200L);
-        handler.postDelayed(refreshNativeFocusTask, 380L);
-    }
-
-    private void syncNativeFocusedNode() {
-        if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS) {
-            return;
-        }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            return;
-        }
-        try {
-            AccessibilityNodeInfo focused = findActualFocusedNode(root);
-            if (focused != null) {
-                try {
-                    Rect r = new Rect();
-                    focused.getBoundsInScreen(r);
-                    applyNativeFocusRectIfValid(r);
-                } finally {
-                    focused.recycle();
-                }
-            }
-        } finally {
-            root.recycle();
+        handler.removeCallbacks(refreshAndWakeFocusTask);
+        handler.removeCallbacks(postBackRescueTask);
+        syncKeepScreenOn();
+        if (overlayView != null) {
+            overlayView.invalidate();
+            // Release 1920x1080 Surface graphic buffers when Netflix is not in foreground
+            overlayView.setVisibility(View.GONE);
         }
     }
 
     /**
-     * On Android 9 + Jetpack Compose, root.findFocus(FOCUS_INPUT) often returns the host
-     * ComposeView ([0,0][1920,1080]) instead of the focused virtual semantics child (e.g. PinotUIEntity).
-     * When that happens, descend the semantics tree (bounded <= 200 nodes) to locate the deepest isFocused() node.
+     * Because Z7xVpnService and NetflixRemoteService share `:vpn`, if AccessibilityManagerService
+     * binds or respawns `:vpn` while OEM background-start restrictions blocked Always-On VPN,
+     * co-start Z7xVpnService directly inside this already-running `:vpn` process.
      */
-    private AccessibilityNodeInfo findActualFocusedNode(AccessibilityNodeInfo root) {
+    private void ensureVpnTunnelAliveInSameProcess() {
+        if (Z7xVpnService.isTunnelActive()) {
+            return;
+        }
+        try {
+            if (VpnConfigManager.hasMihomoConfig(this) && VpnService.prepare(this) == null) {
+                Intent svc = new Intent(this, Z7xVpnService.class);
+                svc.setAction(Z7xVpnService.ACTION_START);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean isTransientNonAppEvent(String pkg, String cls) {
+        if (pkg == null || pkg.isEmpty()) {
+            return true;
+        }
+        if ("com.android.systemui".equals(pkg)
+                || pkg.contains("inputmethod")
+                || pkg.contains("keyboard")
+                || "com.xgimi.duertts".equals(pkg)
+                || "com.xgimi.vcontrol".equals(pkg)
+                || "com.xgimi.gmservice".equals(pkg)
+                || "com.xgimi.osd".equals(pkg)) {
+            return true;
+        }
+        if (cls != null && cls.contains("Toast")) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Determines the real foreground TYPE_APPLICATION package using interactive window layers,
+     * preventing transient Toasts (`android`) or projector OSDs from falsely clearing `netflixForeground`.
+     */
+    private String resolveActiveApplicationPackage(String fallbackEventPkg, String eventCls) {
+        // If Companion's own MainActivity or Search Dialog explicitly entered foreground, yield immediately
+        if (getPackageName().equals(fallbackEventPkg)
+                && (eventCls.contains("MainActivity") || eventCls.contains("Dialog"))) {
+            return getPackageName();
+        }
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null && !windows.isEmpty()) {
+                String bestFocusedPkg = "";
+                int bestFocusedLayer = Integer.MIN_VALUE;
+                String bestActivePkg = "";
+                int bestActiveLayer = Integer.MIN_VALUE;
+
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        continue;
+                    }
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) {
+                        continue;
+                    }
+                    String p = "";
+                    try {
+                        CharSequence cs = r.getPackageName();
+                        if (cs != null) {
+                            p = cs.toString();
+                        }
+                    } finally {
+                        r.recycle();
+                    }
+                    if (p.isEmpty() || isTransientNonAppEvent(p, "")) {
+                        continue;
+                    }
+                    int layer = w.getLayer();
+                    if (w.isFocused() && layer >= bestFocusedLayer) {
+                        bestFocusedLayer = layer;
+                        bestFocusedPkg = p;
+                    }
+                    if ((w.isActive() || bestActivePkg.isEmpty()) && layer >= bestActiveLayer) {
+                        bestActiveLayer = layer;
+                        bestActivePkg = p;
+                    }
+                }
+                if (!bestFocusedPkg.isEmpty()) {
+                    return bestFocusedPkg;
+                }
+                if (!bestActivePkg.isEmpty()) {
+                    return bestActivePkg;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        AccessibilityNodeInfo activeRoot = getRootInActiveWindow();
+        if (activeRoot != null) {
+            try {
+                CharSequence cs = activeRoot.getPackageName();
+                if (cs != null && cs.length() > 0) {
+                    String p = cs.toString();
+                    if (!isTransientNonAppEvent(p, "")) {
+                        return p;
+                    }
+                }
+            } finally {
+                activeRoot.recycle();
+            }
+        }
+
+        if ("android".equals(fallbackEventPkg) && netflixForeground) {
+            // System package "android" transient overlay/toast while inside Netflix
+            return NETFLIX_PKG;
+        }
+        return isTransientNonAppEvent(fallbackEventPkg, eventCls) ? "" : fallbackEventPkg;
+    }
+
+    /**
+     * Collects all interactive Netflix `TYPE_APPLICATION` window roots ordered top-down
+     * (focused window first, then active, then highest z-layer first so modal Details/Dropdown
+     * sheets are always inspected before underlying Home). Caller MUST recycle all returned nodes.
+     */
+    private List<AccessibilityNodeInfo> collectNetflixApplicationRoots() {
+        List<AccessibilityNodeInfo> result = new ArrayList<>();
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null && !windows.isEmpty()) {
+                List<AccessibilityWindowInfo> nfWins = new ArrayList<>();
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w != null && w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        nfWins.add(w);
+                    }
+                }
+                Collections.sort(nfWins, (a, b) -> {
+                    if (a.isFocused() != b.isFocused()) {
+                        return a.isFocused() ? -1 : 1;
+                    }
+                    if (a.isActive() != b.isActive()) {
+                        return a.isActive() ? -1 : 1;
+                    }
+                    return Integer.compare(b.getLayer(), a.getLayer());
+                });
+                for (AccessibilityWindowInfo w : nfWins) {
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r != null) {
+                        CharSequence pkg = r.getPackageName();
+                        if (pkg != null && NETFLIX_PKG.equals(pkg.toString())) {
+                            result.add(r);
+                        } else {
+                            r.recycle();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (result.isEmpty()) {
+            AccessibilityNodeInfo fallback = getRootInActiveWindow();
+            if (fallback != null) {
+                CharSequence pkg = fallback.getPackageName();
+                if (pkg != null && NETFLIX_PKG.equals(pkg.toString())) {
+                    result.add(fallback);
+                } else {
+                    fallback.recycle();
+                }
+            }
+        }
+        diagNetflixWinCount = result.size();
+        return result;
+    }
+
+    private static void recycleAll(List<AccessibilityNodeInfo> nodes) {
+        if (nodes == null) {
+            return;
+        }
+        for (AccessibilityNodeInfo n : nodes) {
+            if (n != null) {
+                try {
+                    n.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        nodes.clear();
+    }
+
+    private boolean isPlayerUiCurrentlyPresent() {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        try {
+            for (AccessibilityNodeInfo r : roots) {
+                if (hasNodeIdBounded(r, "playerTappableContainerTestTag", 0, new int[]{120})
+                        || hasNodeIdBounded(r, "Interrupter", 0, new int[]{100})) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            recycleAll(roots);
+        }
+    }
+
+    private void scheduleNativeFocusSync(boolean wakeIfLost) {
+        handler.removeCallbacks(refreshNativeFocusTask);
+        handler.postDelayed(refreshNativeFocusTask, 55L);
+        handler.postDelayed(refreshNativeFocusTask, 190L);
+        if (wakeIfLost) {
+            handler.removeCallbacks(refreshAndWakeFocusTask);
+            handler.postDelayed(refreshAndWakeFocusTask, 360L);
+        } else {
+            handler.postDelayed(refreshNativeFocusTask, 360L);
+        }
+    }
+
+    private void scheduleTransitionFocusSettlement() {
+        handler.removeCallbacks(refreshNativeFocusTask);
+        handler.removeCallbacks(refreshAndWakeFocusTask);
+        handler.postDelayed(refreshNativeFocusTask, 80L);
+        handler.postDelayed(refreshNativeFocusTask, 240L);
+        handler.postDelayed(refreshAndWakeFocusTask, 480L);
+        handler.postDelayed(refreshAndWakeFocusTask, 850L);
+        handler.postDelayed(refreshAndWakeFocusTask, 1300L);
+    }
+
+    private static boolean isTopFilterBarId(String id) {
+        return id != null && (id.contains("content_bar") || id.contains("categories_selector"));
+    }
+
+    private static final class WindowTreeSnapshot {
+        boolean hasVisibleTabBar;
+        boolean hasVisibleTopFilterBar;
+        boolean hasLolomoGrid;
+        boolean hasProfileGate;
+        AccessibilityNodeInfo treeFocusedLeaf; // must be recycled if non-null
+    }
+
+    private WindowTreeSnapshot inspectWindowTree(AccessibilityNodeInfo root) {
+        WindowTreeSnapshot snap = new WindowTreeSnapshot();
+        if (root == null) {
+            return snap;
+        }
+        int[] budget = new int[]{2000};
+        walkWindowSnapshot(root, 0, budget, snap);
+        return snap;
+    }
+
+    private void walkWindowSnapshot(AccessibilityNodeInfo node, int depth, int[] budget, WindowTreeSnapshot snap) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
+            return;
+        }
+        budget[0]--;
+        String id = node.getViewIdResourceName();
+        boolean visible = node.isVisibleToUser();
+
+        if (id != null && !id.isEmpty()) {
+            if (!snap.hasVisibleTabBar && visible && id.contains("tab_bar_item")) {
+                snap.hasVisibleTabBar = true;
+            }
+            if (!snap.hasVisibleTopFilterBar && visible && isTopFilterBarId(id)) {
+                Rect br = new Rect();
+                node.getBoundsInScreen(br);
+                if (br.height() >= 16 && br.bottom > 0) {
+                    snap.hasVisibleTopFilterBar = true;
+                }
+            }
+            if (!snap.hasLolomoGrid && (id.contains("lolomo_scrollable_column")
+                    || id.contains("LolomoSuccess")
+                    || id.contains("PinotCarouselSection")
+                    || id.contains("PinotUIEntity"))) {
+                snap.hasLolomoGrid = true;
+            }
+            if (!snap.hasProfileGate && id.contains("promo_profile_gate")) {
+                snap.hasProfileGate = true;
+            }
+        }
+
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) {
+                continue;
+            }
+            walkWindowSnapshot(child, depth + 1, budget, snap);
+            child.recycle();
+        }
+
+        // Post-order check ensures deepest focused leaf wins over ancestor containers
+        if (snap.treeFocusedLeaf == null && visible && node.isFocused()) {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            CharSequence clsCs = node.getClassName();
+            String cls = clsCs != null ? clsCs.toString() : "";
+            if (!isHostContainer(node, r, cls) && r.width() >= 16 && r.height() >= 16) {
+                snap.treeFocusedLeaf = AccessibilityNodeInfo.obtain(node);
+            }
+        }
+    }
+
+    private AccessibilityNodeInfo resolveFocusedNodeWithSnapshot(AccessibilityNodeInfo root, WindowTreeSnapshot snap) {
         if (root == null) {
             return null;
         }
         AccessibilityNodeInfo direct = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
         if (direct != null) {
+            AccessibilityNodeInfo deeper = findDeepestFocusedChild(direct, 0, new int[]{FOCUS_SEARCH_BUDGET});
+            if (deeper != null) {
+                direct.recycle();
+                if (snap != null && snap.treeFocusedLeaf != null) {
+                    snap.treeFocusedLeaf.recycle();
+                    snap.treeFocusedLeaf = null;
+                }
+                return deeper;
+            }
             Rect r = new Rect();
             direct.getBoundsInScreen(r);
             CharSequence clsCs = direct.getClassName();
             String cls = clsCs != null ? clsCs.toString() : "";
-            boolean isContainer = cls.contains("ComposeView")
-                    || (r.width() >= screenW - 24 && r.height() >= screenH - 24)
-                    || (r.width() >= screenW - 24 && (r.top <= 90 || r.bottom >= screenH - 140));
-            if (!isContainer && r.width() >= 16 && r.height() >= 16) {
+            if (!isHostContainer(direct, r, cls) && r.width() >= 16 && r.height() >= 16) {
+                if (snap != null && snap.treeFocusedLeaf != null) {
+                    snap.treeFocusedLeaf.recycle();
+                    snap.treeFocusedLeaf = null;
+                }
                 return direct;
             }
-            // Try finding the deepest focused semantics child inside the focused ComposeView first
-            int[] subBudget = new int[]{180};
-            AccessibilityNodeInfo inner = findDeepestFocusedChild(direct, 0, subBudget);
             direct.recycle();
-            if (inner != null) {
-                return inner;
-            }
         }
-        int[] rootBudget = new int[]{200};
+        if (snap != null && snap.treeFocusedLeaf != null) {
+            AccessibilityNodeInfo leaf = snap.treeFocusedLeaf;
+            snap.treeFocusedLeaf = null;
+            return leaf;
+        }
+        return findDeepestFocusedChild(root, 0, new int[]{FOCUS_SEARCH_BUDGET});
+    }
+
+    private void syncNativeFocusedNode(boolean autoWakeIfNoFocus) {
+        if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS) {
+            return;
+        }
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
+            return;
+        }
+        WindowTreeSnapshot primarySnap = null;
+        try {
+            long nowUptime = SystemClock.uptimeMillis();
+            AccessibilityNodeInfo primaryRoot = roots.get(0);
+            primarySnap = inspectWindowTree(primaryRoot);
+            boolean primaryHasTabBar = primarySnap.hasVisibleTabBar;
+            boolean primaryHasLolomoGrid = primarySnap.hasLolomoGrid;
+
+            // In Netflix 9.x tablet/landscape UI, Show Details keeps the floating bottom tab bar visible,
+            // while replacing `lolomo_scrollable_column` with the Details view!
+            // Tracking `primaryHasLolomoGrid` cleanly detects returning from Show Details -> Poster Grid
+            // across Home, '节目' (TV Shows), and '电影' (Movies) for ALL remote types.
+            boolean justReturnedToLolomoGrid = false;
+            if (!primaryHasLolomoGrid && primaryHasTabBar) {
+                wasOnNonLolomoScreen = true;
+            } else if (!primaryHasLolomoGrid && !primarySnap.hasProfileGate) {
+                wasOnNonLolomoScreen = true;
+            } else if (primaryHasLolomoGrid && wasOnNonLolomoScreen) {
+                wasOnNonLolomoScreen = false;
+                justReturnedToLolomoGrid = true;
+            }
+
+            AccessibilityNodeInfo primaryFocused = resolveFocusedNodeWithSnapshot(primaryRoot, primarySnap);
+
+            if ((justReturnedToLolomoGrid || (awaitingBackFromDetails && nowUptime - backPressedAt <= 2200L))
+                    && primaryHasLolomoGrid
+                    && nowUptime >= rescueCooldownUntil) {
+                if (primaryFocused == null) {
+                    awaitingBackFromDetails = false;
+                    rescueFocusToMiddleContent(primaryRoot, primaryHasTabBar, RESCUE_RETURN_FROM_DETAILS,
+                            hasLastMiddleContentRect ? lastMiddleContentRect.centerX() : (int) cursorX);
+                    return;
+                }
+                Rect fr = new Rect();
+                primaryFocused.getBoundsInScreen(fr);
+                String fid = primaryFocused.getViewIdResourceName();
+                if (isBottomNavBarNode(fid, fr, primaryHasTabBar)) {
+                    primaryFocused.recycle();
+                    awaitingBackFromDetails = false;
+                    rescueFocusToMiddleContent(primaryRoot, primaryHasTabBar, RESCUE_RETURN_FROM_DETAILS,
+                            hasLastMiddleContentRect ? lastMiddleContentRect.centerX() : fr.centerX());
+                    return;
+                }
+            }
+
+            AccessibilityNodeInfo focused = primaryFocused;
+            AccessibilityNodeInfo ownerRoot = (focused != null) ? primaryRoot : null;
+            WindowTreeSnapshot ownerSnap = (focused != null) ? primarySnap : null;
+
+            if (focused == null) {
+                for (int i = 1; i < roots.size(); i++) {
+                    AccessibilityNodeInfo r = roots.get(i);
+                    WindowTreeSnapshot s = inspectWindowTree(r);
+                    AccessibilityNodeInfo f = resolveFocusedNodeWithSnapshot(r, s);
+                    if (s.treeFocusedLeaf != null) {
+                        s.treeFocusedLeaf.recycle();
+                        s.treeFocusedLeaf = null;
+                    }
+                    if (f != null) {
+                        focused = f;
+                        ownerRoot = r;
+                        ownerSnap = s;
+                        break;
+                    }
+                }
+            }
+
+            if (focused != null) {
+                try {
+                    Rect r = new Rect();
+                    focused.getBoundsInScreen(r);
+                    String id = focused.getViewIdResourceName();
+                    boolean hasTabBar = ownerSnap != null && ownerSnap.hasVisibleTabBar;
+                    boolean hasTopFilterBar = ownerSnap != null && ownerSnap.hasVisibleTopFilterBar;
+                    boolean onLolomo = ownerSnap != null && ownerSnap.hasLolomoGrid;
+                    int newZone = classifyFocusZone(id, r, hasTopFilterBar, hasTabBar);
+
+                    // Universal Bar-Teleportation Guard:
+                    // Catches direct Top<->Bottom zone jumps across Middle Content for ALL remote types.
+                    if (ownerRoot != null && nowUptime >= rescueCooldownUntil && (nowUptime - lastZoneUpdatedAt <= 15_000L)) {
+                        if (lastKnownFocusZone == ZONE_TOP_BAR && newZone == ZONE_BOTTOM_BAR) {
+                            rescueFocusToMiddleContent(ownerRoot, hasTabBar, RESCUE_FROM_TOP_BAR, lastKnownFocusCenterX);
+                            return;
+                        }
+                        if (lastKnownFocusZone == ZONE_BOTTOM_BAR && newZone == ZONE_TOP_BAR) {
+                            rescueFocusToMiddleContent(ownerRoot, hasTabBar, RESCUE_FROM_BOTTOM_BAR, lastKnownFocusCenterX);
+                            return;
+                        }
+                    }
+
+                    lastKnownFocusZone = newZone;
+                    lastKnownFocusCenterX = r.centerX();
+                    lastZoneUpdatedAt = nowUptime;
+                    applyFocusedNode(focused, onLolomo);
+                } finally {
+                    focused.recycle();
+                }
+                return;
+            }
+
+            // No node in ANY Netflix window currently has keyboard focus!
+            if ((autoWakeIfNoFocus || justReturnedToLolomoGrid) && !usingFallbackHighlightTarget && nowUptime >= rescueCooldownUntil) {
+                int mode = (hasLastMiddleContentRect && primaryHasLolomoGrid)
+                        ? RESCUE_RETURN_FROM_DETAILS
+                        : RESCUE_LOST_FOCUS;
+                rescueFocusToMiddleContent(primaryRoot, primaryHasTabBar, mode,
+                        hasLastMiddleContentRect ? lastMiddleContentRect.centerX() : (int) cursorX);
+            }
+        } finally {
+            if (primarySnap != null && primarySnap.treeFocusedLeaf != null) {
+                primarySnap.treeFocusedLeaf.recycle();
+                primarySnap.treeFocusedLeaf = null;
+            }
+            recycleAll(roots);
+            scheduleDiagFlush();
+        }
+    }
+
+    /**
+     * Deep, R8-obfuscation-proof search for the actual focused leaf widget/semantics node.
+     * Always checks for deeper focused semantics children inside `FOCUS_INPUT` BEFORE accepting
+     * `direct`, so obfuscated `o.aUI` ComposeViews of any dimensions never swallow leaf focus.
+     */
+    private AccessibilityNodeInfo findActualFocusedNodeInRoot(AccessibilityNodeInfo root) {
+        if (root == null) {
+            return null;
+        }
+        AccessibilityNodeInfo direct = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (direct != null) {
+            int[] subBudget = new int[]{FOCUS_SEARCH_BUDGET};
+            AccessibilityNodeInfo deeper = findDeepestFocusedChild(direct, 0, subBudget);
+            if (deeper != null) {
+                direct.recycle();
+                return deeper;
+            }
+            Rect r = new Rect();
+            direct.getBoundsInScreen(r);
+            CharSequence clsCs = direct.getClassName();
+            String cls = clsCs != null ? clsCs.toString() : "";
+            if (!isHostContainer(direct, r, cls) && r.width() >= 16 && r.height() >= 16) {
+                return direct;
+            }
+            direct.recycle();
+        }
+        int[] rootBudget = new int[]{FOCUS_SEARCH_BUDGET};
         return findDeepestFocusedChild(root, 0, rootBudget);
     }
 
     private AccessibilityNodeInfo findDeepestFocusedChild(AccessibilityNodeInfo node, int depth, int[] budget) {
-        if (node == null || depth > 14 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return null;
         }
         budget[0]--;
-        int count = Math.min(node.getChildCount(), 24);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                AccessibilityNodeInfo deeper = findDeepestFocusedChild(child, depth + 1, budget);
-                if (deeper != null) {
-                    child.recycle();
-                    return deeper;
-                }
-                if (child.isFocused()) {
-                    Rect r = new Rect();
-                    child.getBoundsInScreen(r);
-                    CharSequence clsCs = child.getClassName();
-                    String cls = clsCs != null ? clsCs.toString() : "";
-                    boolean isFullScreen = r.width() >= screenW - 24 && r.height() >= screenH - 24;
-                    if (!isFullScreen && !cls.contains("ComposeView") && r.width() >= 16 && r.height() >= 16) {
-                        return child;
-                    }
-                }
-                child.recycle();
+            if (child == null) {
+                continue;
             }
+            AccessibilityNodeInfo deeper = findDeepestFocusedChild(child, depth + 1, budget);
+            if (deeper != null) {
+                child.recycle();
+                return deeper;
+            }
+            if (child.isFocused() && child.isVisibleToUser()) {
+                Rect r = new Rect();
+                child.getBoundsInScreen(r);
+                CharSequence clsCs = child.getClassName();
+                String cls = clsCs != null ? clsCs.toString() : "";
+                if (!isHostContainer(child, r, cls) && r.width() >= 16 && r.height() >= 16) {
+                    return child;
+                }
+            }
+            child.recycle();
         }
         return null;
     }
 
-    private void applyNativeFocusRectIfValid(Rect r) {
-        if (r == null) {
+    private boolean isHostContainer(AccessibilityNodeInfo node, Rect r, String cls) {
+        if (cls != null && cls.contains("ComposeView")) {
+            return true;
+        }
+        // Fullscreen container ([0,0][1920,1080])
+        if (r.width() >= screenW - 12 && r.height() >= screenH - 36) {
+            return true;
+        }
+        // Full-width unclickable bar/sheet host ComposeView (e.g. o.aUI [0,78][1920,186] or [0,954][1920,1080])
+        if (!node.isClickable() && r.width() >= screenW - 8) {
+            if (r.top <= 90 || r.bottom >= screenH - 140 || r.height() >= screenH - 180) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void applyFocusedNode(AccessibilityNodeInfo node) {
+        applyFocusedNode(node, false);
+    }
+
+    private void applyFocusedNode(AccessibilityNodeInfo node, boolean saveAsLolomoPoster) {
+        if (node == null) {
             return;
+        }
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        String id = node.getViewIdResourceName();
+        CharSequence clsCs = node.getClassName();
+        String cls = clsCs != null ? clsCs.toString() : "";
+
+        if (!applyNativeFocusRectIfValid(r)) {
+            return;
+        }
+        usingFallbackHighlightTarget = false;
+        diagFocusId = id != null ? id : "";
+        diagFocusCls = cls;
+
+        // Only remember middle-band poster coordinates while on the Lolomo grid so moving inside
+        // Show Details never overwrites the poster we want to return to on BACK!
+        boolean isBarId = isTopFilterBarId(id) || (id != null && id.contains("tab_bar_item"));
+        boolean isPinotPoster = id != null && (id.contains("PinotUIEntity") || id.contains("billboard"));
+        if ((saveAsLolomoPoster || isPinotPoster)
+                && !isBarId
+                && r.bottom > screenH * 0.175f
+                && !(r.top >= screenH * 0.875f && r.height() <= screenH * 0.14f)) {
+            lastMiddleContentRect.set(r);
+            hasLastMiddleContentRect = true;
+        }
+    }
+
+    private boolean applyNativeFocusRectIfValid(Rect r) {
+        if (r == null) {
+            return false;
         }
         int w = r.width();
         int h = r.height();
-        if (w < 16 || h < 16 || (w >= screenW - 24 && h >= screenH - 24)) {
-            return;
+        if (w < 16 || h < 16 || (w >= screenW - 12 && h >= screenH - 36)) {
+            return false;
         }
         float pad = 6f;
         nativeFocusRect.set(
@@ -450,20 +1096,11 @@ public class NetflixRemoteService extends AccessibilityService {
         if (overlayView != null) {
             overlayView.invalidate();
         }
+        return true;
     }
 
     private static boolean isPlayerActivityClass(String cls) {
         return cls != null && (cls.contains("PlayerActivity") || cls.contains(".ui.player."));
-    }
-
-    private static boolean isTopLevelNetflixScreenClass(String cls) {
-        if (cls == null || cls.isEmpty()) {
-            return false;
-        }
-        if (cls.startsWith("android.") || cls.startsWith("androidx.") || isPlayerActivityClass(cls)) {
-            return false;
-        }
-        return true;
     }
 
     @Override
@@ -474,7 +1111,7 @@ public class NetflixRemoteService extends AccessibilityService {
         int keyCode = event.getKeyCode();
         int action = event.getAction();
 
-        // Always pass through Volume Up, Volume Down, Mute, Home, and XGIMI projector hardware keys
+        // Always pass through Volume Up, Volume Down, Mute, Home, and projector hardware keys
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP
                 || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
                 || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
@@ -502,18 +1139,19 @@ public class NetflixRemoteService extends AccessibilityService {
                     currentMode = MODE_PLAYBACK;
                     showHud("🎬 已返回观影按键模式");
                 } else if (currentMode == MODE_NATIVE_FOCUS) {
-                    scheduleNativeFocusSync();
-                    // When returning from Details to Home, Netflix dumps focus onto bottom tab_bar_item_Home.
-                    // Auto-rescue focus back into the visible poster grid after transition settles!
-                    handler.removeCallbacks(rescueHomeTabFocusTask);
-                    handler.postDelayed(rescueHomeTabFocusTask, 420L);
-                    handler.postDelayed(rescueHomeTabFocusTask, 900L);
+                    awaitingBackFromDetails = true;
+                    backPressedAt = SystemClock.uptimeMillis();
+                    scheduleTransitionFocusSettlement();
+                    handler.removeCallbacks(postBackRescueTask);
+                    handler.postDelayed(postBackRescueTask, 280L);
+                    handler.postDelayed(postBackRescueTask, 550L);
+                    handler.postDelayed(postBackRescueTask, 950L);
                 }
             }
             return false;
         }
 
-        // Hot-reload custom remote keybindings across processes via O(1) mtime check
+        // Hot-reload custom remote keybindings across processes via O(1) stat(2) check
         syncRemoteKeyPrefs();
 
         // Dedicated Search shortcut key (optional user-configured single-press key)
@@ -554,44 +1192,59 @@ public class NetflixRemoteService extends AccessibilityService {
         }
 
         // ------------------------------------------------------------------
-        // MODE_NATIVE_FOCUS (Browsing) with Home Top/Bottom Bar Focus-Trap Rescue
+        // MODE_NATIVE_FOCUS (Browsing) with Deterministic Bar Escape & Focus Recovery
         // ------------------------------------------------------------------
         if (currentMode == MODE_NATIVE_FOCUS) {
             if (isDpadDirection(keyCode)) {
                 if (action == KeyEvent.ACTION_DOWN) {
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_UP && isTrappedOnHomeBar(true)) {
-                        suppressedBarRescueKey = keyCode;
-                        suppressedBarRescueUp = true;
-                        return true;
-                    }
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && isTrappedOnHomeBar(false)) {
-                        suppressedBarRescueKey = keyCode;
-                        suppressedBarRescueUp = false;
-                        return true;
+                    lastDpadDirectionKey = keyCode;
+                    lastDpadPressAt = SystemClock.uptimeMillis();
+                    awaitingBackFromDetails = false;
+
+                    if (event.getRepeatCount() == 0) {
+                        int[] anchorOut = new int[]{(int) cursorX};
+                        int barRescueMode = detectBarEscapeNeeded(keyCode, anchorOut);
+                        if (barRescueMode != 0) {
+                            suppressedBarRescueKey = keyCode;
+                            suppressedBarRescueMode = barRescueMode;
+                            suppressedBarAnchorX = anchorOut[0];
+                            return true;
+                        }
                     }
                     nativeDpadHeld = true;
-                    scheduleNativeFocusSync();
+                    scheduleNativeFocusSync(false);
                     handler.removeCallbacks(nativeHoldSyncTicker);
                     handler.postDelayed(nativeHoldSyncTicker, 160L);
                 } else if (action == KeyEvent.ACTION_UP) {
                     if (suppressedBarRescueKey == keyCode) {
-                        final boolean upward = suppressedBarRescueUp;
+                        final int mode = suppressedBarRescueMode;
+                        final int anchorX = suppressedBarAnchorX;
                         suppressedBarRescueKey = 0;
-                        hasNativeFocus = false;
-                        if (overlayView != null) {
-                            overlayView.invalidate();
-                        }
-                        showHud("🟨 已回到节目列表，按方向键选择海报");
-                        // Dispatch micro-swipe AFTER ACTION_UP settles so InputFilter never cancels the gesture
-                        handler.postDelayed(() -> dispatchPosterFocusRescueSwipe(upward), 70L);
+                        suppressedBarRescueMode = 0;
+                        executeBarEscapeNow(mode, anchorX);
                         return true;
                     }
                     nativeDpadHeld = false;
                     handler.removeCallbacks(nativeHoldSyncTicker);
-                    scheduleNativeFocusSync();
+                    // Pass wakeIfLost=true so if focus was lost after closing a sheet, 1 D-pad press wakes it!
+                    scheduleNativeFocusSync(true);
                 }
+                return false;
             } else if (isConfirmKey(keyCode)) {
-                scheduleNativeFocusSync();
+                // If Compose is momentarily in Touch Mode on a fallback-highlighted card, click it directly!
+                if (usingFallbackHighlightTarget && hasNativeFocus) {
+                    if (action == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                        usingFallbackHighlightTarget = false;
+                        dispatchTap(nativeFocusRect.centerX(), nativeFocusRect.centerY());
+                        scheduleTransitionFocusSettlement();
+                    }
+                    return true;
+                }
+                if (action == KeyEvent.ACTION_UP) {
+                    awaitingBackFromDetails = false;
+                    scheduleTransitionFocusSettlement();
+                }
+                return false;
             }
             return false;
         }
@@ -615,20 +1268,17 @@ public class NetflixRemoteService extends AccessibilityService {
         if (currentMode == MODE_PLAYBACK) {
             if (isDpadDirection(keyCode) || isConfirmKey(keyCode)) {
                 if (action == KeyEvent.ACTION_DOWN) {
-                    // Check if "还在吗？" Interrupter or another interactive prompt is blocking playback!
                     List<Rect> promptBtns = findActivePlayerPromptButtons();
                     if (!promptBtns.isEmpty()) {
                         promptButtonRects.clear();
                         promptButtonRects.addAll(promptBtns);
                         promptFocusIdx = 0;
                         if (isConfirmKey(keyCode)) {
-                            // Pressing OK directly on "还在吗？" immediately clicks the top primary option ("继续观看")!
                             Rect first = promptButtonRects.get(0);
                             promptButtonRects.clear();
                             dispatchTap(first.exactCenterX(), first.exactCenterY());
                             showHud("▶ 已确认继续观看");
                         } else {
-                            // Pressing any direction key illuminates the Neon-Gold selection box on the prompt buttons
                             currentMode = MODE_PLAYER_PROMPT;
                             showHud("🟨 已选中弹窗选项：上下键切换（继续观看/从头播放/停止播放）· OK确认");
                             if (overlayView != null) {
@@ -715,6 +1365,7 @@ public class NetflixRemoteService extends AccessibilityService {
     public void onDestroy() {
         serviceConnected = false;
         handler.removeCallbacksAndMessages(null);
+        diagIoExecutor.shutdownNow();
         if (overlayAdded && windowManager != null && overlayView != null) {
             try {
                 windowManager.removeView(overlayView);
@@ -726,99 +1377,468 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     // =========================================================================
-    // BUG 2 FIX: Rescue Home Focus Trapped Between Top Menu & Bottom Menu
+    // Deterministic Top/Bottom Bar Escape & Details->Back Poster Focus Engine
     // =========================================================================
 
-    private void rescueHomeFocusIfTrappedOnTabBar() {
-        if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS || inPlayerActivity) {
-            return;
-        }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            return;
-        }
-        try {
-            AccessibilityNodeInfo focused = findActualFocusedNode(root);
-            if (focused == null) {
-                return;
-            }
-            String id = focused.getViewIdResourceName();
-            focused.recycle();
+    private static final class FocusCandidate {
+        final AccessibilityNodeInfo node; // owned by candidate list; must be recycled
+        final Rect rect;
+        final String id;
+        final boolean hasFocusableChild;
 
-            // When returning from Details to Home, Netflix dumps focus onto tab_bar_item_Home
-            // (trapping FocusFinder between Top Bar and Bottom Bar over overlapping ComposeView).
-            // A 44px micro-swipe on lolomo_scrollable_column clears the stuck bar focus so the
-            // very next D-pad press enters the PinotUIEntity poster grid directly!
-            if (id != null && id.contains("tab_bar_item_Home")
-                    && hasNodeIdBounded(root, "lolomo_scrollable_column", 0, new int[]{80})) {
-                hasNativeFocus = false;
-                if (overlayView != null) {
-                    overlayView.invalidate();
-                }
-                dispatchPosterFocusRescueSwipe(true);
-            }
-        } finally {
-            root.recycle();
+        FocusCandidate(AccessibilityNodeInfo node, Rect rect, String id, boolean hasFocusableChild) {
+            this.node = node;
+            this.rect = rect;
+            this.id = id != null ? id : "";
+            this.hasFocusableChild = hasFocusableChild;
         }
     }
 
-    private boolean isTrappedOnHomeBar(boolean pressingUp) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            return false;
+    private boolean isBottomNavBarNode(String id, Rect r, boolean hasTabBarInTree) {
+        if (id != null && id.contains("tab_bar_item")) {
+            return true;
         }
+        return hasTabBarInTree && r.top >= screenH * 0.875f && r.height() <= screenH * 0.14f;
+    }
+
+    private boolean isTopGenreOrHeaderNode(String id, Rect r, boolean hasTopFilterBarInTree, boolean hasTabBarInTree) {
+        if (isTopFilterBarId(id)) {
+            return true;
+        }
+        // Top Genre / Categories chip row region (y ~ 68..190) when top filter bar exists
+        if (hasTopFilterBarInTree && r.top >= screenH * 0.06f && r.bottom <= screenH * 0.19f && r.height() < 150) {
+            return true;
+        }
+        // Top-most action header (y <= 97) when NO visible genre/category chip bar exists underneath it
+        if (!hasTopFilterBarInTree && hasTabBarInTree && r.bottom <= screenH * 0.09f) {
+            return true;
+        }
+        return false;
+    }
+
+    private int classifyFocusZone(String id, Rect r, boolean hasTopFilterBar, boolean hasTabBar) {
+        if (isBottomNavBarNode(id, r, hasTabBar)) {
+            return ZONE_BOTTOM_BAR;
+        }
+        if (isTopFilterBarId(id) || (r.bottom <= screenH * 0.19f && (hasTopFilterBar || hasTabBar))) {
+            return ZONE_TOP_BAR;
+        }
+        return ZONE_MIDDLE;
+    }
+
+    /**
+     * Checks on ACTION_DOWN whether pressing UP or DOWN would trigger Netflix's sibling-ComposeView
+     * FocusFinder trap (jumping over middle posters straight to the opposite bar).
+     */
+    private int detectBarEscapeNeeded(int keyCode, int[] anchorXOut) {
+        if (keyCode != KeyEvent.KEYCODE_DPAD_UP && keyCode != KeyEvent.KEYCODE_DPAD_DOWN) {
+            return 0;
+        }
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
+            return 0;
+        }
+        WindowTreeSnapshot snap = null;
         try {
-            AccessibilityNodeInfo focused = findActualFocusedNode(root);
+            // Only intervene on main multi-bar screens (if a modal Dropdown/Dialog window is on top without bars, let native D-pad work)
+            AccessibilityNodeInfo topRoot = roots.get(0);
+            snap = inspectWindowTree(topRoot);
+            AccessibilityNodeInfo focused = resolveFocusedNodeWithSnapshot(topRoot, snap);
             if (focused == null) {
-                return false;
+                return 0;
             }
-            String id = focused.getViewIdResourceName();
+            String id;
             Rect curRect = new Rect();
-            focused.getBoundsInScreen(curRect);
+            try {
+                id = focused.getViewIdResourceName();
+                focused.getBoundsInScreen(curRect);
+            } finally {
+                focused.recycle();
+            }
+            anchorXOut[0] = curRect.centerX();
+
+            boolean hasTabBar = snap.hasVisibleTabBar;
+            boolean hasTopFilterBar = snap.hasVisibleTopFilterBar;
+
+            boolean wantUpFromBottom = (keyCode == KeyEvent.KEYCODE_DPAD_UP)
+                    && isBottomNavBarNode(id, curRect, hasTabBar);
+            boolean wantDownFromTop = (keyCode == KeyEvent.KEYCODE_DPAD_DOWN)
+                    && isTopGenreOrHeaderNode(id, curRect, hasTopFilterBar, hasTabBar);
+
+            if (!wantUpFromBottom && !wantDownFromTop) {
+                return 0;
+            }
+
+            // Confirm at least one focusable middle-content item exists on this screen
+            List<FocusCandidate> middle = new ArrayList<>();
+            try {
+                collectMiddleContentCandidates(topRoot, 0, new int[]{FOCUS_SEARCH_BUDGET}, hasTabBar, middle);
+                if (middle.isEmpty()) {
+                    return 0;
+                }
+                return wantUpFromBottom ? RESCUE_FROM_BOTTOM_BAR : RESCUE_FROM_TOP_BAR;
+            } finally {
+                recycleCandidates(middle);
+            }
+        } finally {
+            if (snap != null && snap.treeFocusedLeaf != null) {
+                snap.treeFocusedLeaf.recycle();
+                snap.treeFocusedLeaf = null;
+            }
+            recycleAll(roots);
+        }
+    }
+
+    private void handlePostBackFocusSettlement() {
+        if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS || inPlayerActivity) {
+            return;
+        }
+        if (!awaitingBackFromDetails || SystemClock.uptimeMillis() - backPressedAt > 2500L) {
+            awaitingBackFromDetails = false;
+            return;
+        }
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
+            return;
+        }
+        WindowTreeSnapshot snap = null;
+        try {
+            AccessibilityNodeInfo topRoot = roots.get(0);
+            snap = inspectWindowTree(topRoot);
+            boolean hasTabBar = snap.hasVisibleTabBar;
+            AccessibilityNodeInfo focused = resolveFocusedNodeWithSnapshot(topRoot, snap);
+            if (focused == null) {
+                awaitingBackFromDetails = false;
+                int mode = (hasTabBar && snap.hasLolomoGrid) ? RESCUE_RETURN_FROM_DETAILS : RESCUE_LOST_FOCUS;
+                rescueFocusToMiddleContent(topRoot, hasTabBar, mode,
+                        hasLastMiddleContentRect ? lastMiddleContentRect.centerX() : (int) cursorX);
+                return;
+            }
+            Rect fr = new Rect();
+            String fid = focused.getViewIdResourceName();
+            focused.getBoundsInScreen(fr);
             focused.recycle();
 
-            boolean onBottomBar = (id != null && id.contains("tab_bar_item"))
-                    || curRect.top >= screenH * 0.86f;
-            boolean onTopBar = (id != null && id.contains("content_bar_chip"))
-                    || (curRect.bottom <= screenH * 0.19f && curRect.height() < 160);
-
-            if ((pressingUp && onBottomBar) || (!pressingUp && onTopBar)) {
-                return hasNodeIdBounded(root, "lolomo_scrollable_column", 0, new int[]{80});
+            if (hasTabBar && isBottomNavBarNode(fid, fr, true)) {
+                awaitingBackFromDetails = false;
+                rescueFocusToMiddleContent(topRoot, true, RESCUE_RETURN_FROM_DETAILS,
+                        hasLastMiddleContentRect ? lastMiddleContentRect.centerX() : fr.centerX());
+            } else if (hasTabBar && !isTopGenreOrHeaderNode(fid, fr, snap.hasVisibleTopFilterBar, true)) {
+                // Already landed cleanly on a middle-band poster!
+                awaitingBackFromDetails = false;
+                syncNativeFocusedNode(false);
             }
-            return false;
         } finally {
-            root.recycle();
+            if (snap != null && snap.treeFocusedLeaf != null) {
+                snap.treeFocusedLeaf.recycle();
+                snap.treeFocusedLeaf = null;
+            }
+            recycleAll(roots);
         }
+    }
+
+    private void executeBarEscapeNow(final int rescueMode, final int anchorX) {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
+            return;
+        }
+        WindowTreeSnapshot snap = null;
+        try {
+            AccessibilityNodeInfo topRoot = roots.get(0);
+            snap = inspectWindowTree(topRoot);
+            rescueFocusToMiddleContent(topRoot, snap.hasVisibleTabBar, rescueMode, anchorX);
+        } finally {
+            if (snap != null && snap.treeFocusedLeaf != null) {
+                snap.treeFocusedLeaf.recycle();
+                snap.treeFocusedLeaf = null;
+            }
+            recycleAll(roots);
+        }
+    }
+
+    /**
+     * Moves keyboard focus and the Neon-Gold highlight frame directly onto the best visible
+     * middle-band poster/CTA. Verifies 80ms later that Android surrendered bar View focus; if
+     * Android 9's sibling ComposeView held onto `.F......` focus, performs a micro-swipe to break
+     * the bar's View focus and immediately re-applies `ACTION_FOCUS` on the target card.
+     */
+    private void rescueFocusToMiddleContent(AccessibilityNodeInfo root, final boolean hasTabBar,
+                                            final int rescueMode, final int anchorX) {
+        List<FocusCandidate> candidates = new ArrayList<>();
+        try {
+            collectMiddleContentCandidates(root, 0, new int[]{FOCUS_SEARCH_BUDGET}, hasTabBar, candidates);
+            if (candidates.isEmpty()) {
+                return;
+            }
+            sortCandidatesForRescue(candidates, rescueMode, anchorX);
+
+            FocusCandidate chosen = candidates.get(0);
+            boolean focusedOk = false;
+            for (FocusCandidate c : candidates) {
+                if (requestFocusWithHostChain(c.node)) {
+                    chosen = c;
+                    focusedOk = true;
+                    break;
+                }
+            }
+
+            // Snap Neon-Gold frame immediately onto the chosen card (zero blank frame!)
+            rescueCooldownUntil = SystemClock.uptimeMillis() + 420L;
+            final Rect chosenRect = new Rect(chosen.rect);
+            applyNativeFocusRectIfValid(chosenRect);
+            usingFallbackHighlightTarget = !focusedOk;
+            lastKnownFocusZone = ZONE_MIDDLE;
+            lastKnownFocusCenterX = chosenRect.centerX();
+            lastZoneUpdatedAt = SystemClock.uptimeMillis();
+            diagLastRescue = "mode=" + rescueMode + ":direct=" + focusedOk + ":id=" + shorten(chosen.id, 24) + ":rect=" + chosenRect.toShortString();
+            scheduleDiagFlush();
+
+            // Verify 80ms later whether actual focus moved off the Top/Bottom Bar into Middle Content
+            handler.postDelayed(() -> verifyMiddleLandingOrSwipeFallback(rescueMode, anchorX, chosenRect), 80L);
+        } finally {
+            recycleCandidates(candidates);
+        }
+    }
+
+    private void verifyMiddleLandingOrSwipeFallback(final int rescueMode, final int anchorX, final Rect expectedRect) {
+        if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS || inPlayerActivity) {
+            return;
+        }
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
+            return;
+        }
+        WindowTreeSnapshot snap = null;
+        try {
+            AccessibilityNodeInfo topRoot = roots.get(0);
+            snap = inspectWindowTree(topRoot);
+            boolean hasTabBar = snap.hasVisibleTabBar;
+            boolean hasTopFilterBar = snap.hasVisibleTopFilterBar;
+            AccessibilityNodeInfo focused = resolveFocusedNodeWithSnapshot(topRoot, snap);
+            if (focused != null) {
+                Rect fr = new Rect();
+                String fid = focused.getViewIdResourceName();
+                focused.getBoundsInScreen(fr);
+                boolean stillOnBar = isBottomNavBarNode(fid, fr, hasTabBar)
+                        || isTopGenreOrHeaderNode(fid, fr, hasTopFilterBar, hasTabBar);
+                if (!stillOnBar) {
+                    // Direct ACTION_FOCUS succeeded cleanly!
+                    applyFocusedNode(focused, snap.hasLolomoGrid);
+                    focused.recycle();
+                    return;
+                }
+                focused.recycle();
+            } else if (!hasTabBar) {
+                // On a Details/modal page without bars: keep expectedRect highlighted & clickable
+                applyNativeFocusRectIfValid(expectedRect);
+                usingFallbackHighlightTarget = true;
+                return;
+            }
+
+            // Fallback: Android 9 sibling ComposeView held `.F......` focus on the bar.
+            // Break bar focus with a tiny middle-viewport touch drag, then re-focus the poster!
+            boolean upward = (rescueMode != RESCUE_FROM_TOP_BAR);
+            applyNativeFocusRectIfValid(expectedRect);
+            usingFallbackHighlightTarget = true;
+            diagLastRescue = "mode=" + rescueMode + ":swipe_fallback";
+            scheduleDiagFlush();
+
+            dispatchPosterFocusRescueSwipe(upward);
+            handler.postDelayed(() -> {
+                if (!netflixForeground || currentMode != MODE_NATIVE_FOCUS || inPlayerActivity) {
+                    return;
+                }
+                List<AccessibilityNodeInfo> postRoots = collectNetflixApplicationRoots();
+                try {
+                    if (!postRoots.isEmpty()) {
+                        AccessibilityNodeInfo r0 = postRoots.get(0);
+                        List<FocusCandidate> postCands = new ArrayList<>();
+                        try {
+                            boolean postHasTab = hasNodeIdBounded(r0, "tab_bar_item", 0, new int[]{350});
+                            collectMiddleContentCandidates(r0, 0, new int[]{FOCUS_SEARCH_BUDGET}, postHasTab, postCands);
+                            if (!postCands.isEmpty()) {
+                                sortCandidatesForRescue(postCands, rescueMode, anchorX);
+                                FocusCandidate best = postCands.get(0);
+                                boolean ok = false;
+                                for (FocusCandidate c : postCands) {
+                                    if (requestFocusWithHostChain(c.node)) {
+                                        best = c;
+                                        ok = true;
+                                        break;
+                                    }
+                                }
+                                applyNativeFocusRectIfValid(best.rect);
+                                usingFallbackHighlightTarget = !ok;
+                                if (ok) {
+                                    scheduleNativeFocusSync(false);
+                                }
+                            }
+                        } finally {
+                            recycleCandidates(postCands);
+                        }
+                    }
+                } finally {
+                    recycleAll(postRoots);
+                }
+                scheduleDiagFlush();
+            }, 195L);
+        } finally {
+            if (snap != null && snap.treeFocusedLeaf != null) {
+                snap.treeFocusedLeaf.recycle();
+                snap.treeFocusedLeaf = null;
+            }
+            recycleAll(roots);
+        }
+    }
+
+    private static boolean requestFocusWithHostChain(AccessibilityNodeInfo target) {
+        if (target == null) {
+            return false;
+        }
+        // Try focusing target directly first
+        if (target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
+            return true;
+        }
+        // Walk up to nearest focusable ancestor (e.g. host ComposeView o.aUI) to pull Android View focus first
+        List<AccessibilityNodeInfo> parents = new ArrayList<>();
+        AccessibilityNodeInfo cur = target.getParent();
+        int hops = 0;
+        while (cur != null && hops < 10) {
+            parents.add(cur);
+            cur = cur.getParent();
+            hops++;
+        }
+        try {
+            for (int i = parents.size() - 1; i >= 0; i--) {
+                AccessibilityNodeInfo p = parents.get(i);
+                if (p.isFocusable()) {
+                    p.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                }
+            }
+        } finally {
+            recycleAll(parents);
+        }
+        return target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+    }
+
+    private boolean collectMiddleContentCandidates(AccessibilityNodeInfo node, int depth, int[] budget,
+                                                   boolean hasTabBar, List<FocusCandidate> out) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
+            return false;
+        }
+        budget[0]--;
+        String id = node.getViewIdResourceName();
+        // Prune entire Top Content / Category Chip Bar and Bottom Tab Bar subtrees immediately
+        if (isTopFilterBarId(id) || (id != null && id.contains("tab_bar_item"))) {
+            return false;
+        }
+
+        boolean anyChildFocusable = false;
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                if (collectMiddleContentCandidates(child, depth + 1, budget, hasTabBar, out)) {
+                    anyChildFocusable = true;
+                }
+                child.recycle();
+            }
+        }
+
+        if (node.isFocusable() && node.isVisibleToUser()) {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            CharSequence clsCs = node.getClassName();
+            String cls = clsCs != null ? clsCs.toString() : "";
+
+            boolean validMiddle = !isHostContainer(node, r, cls)
+                    && !isBottomNavBarNode(id, r, hasTabBar)
+                    && r.width() >= 44
+                    && r.height() >= 34
+                    && r.right > 20
+                    && r.left < screenW - 20
+                    && r.bottom > (hasTabBar ? screenH * 0.175f : 76f)
+                    && r.top < (hasTabBar ? screenH - 80 : screenH - 36);
+
+            if (validMiddle) {
+                out.add(new FocusCandidate(AccessibilityNodeInfo.obtain(node), r, id, anyChildFocusable));
+                return true;
+            }
+        }
+        return anyChildFocusable;
+    }
+
+    private void sortCandidatesForRescue(List<FocusCandidate> list, final int rescueMode, final int anchorX) {
+        final int targetX = (anchorX > 0 && anchorX < screenW) ? anchorX : (screenW / 2);
+        Collections.sort(list, (a, b) -> {
+            // Prefer leaf cards/buttons (e.g. PinotUIEntity, PlayButton) over giant wrapper containers that hold inner buttons
+            if (a.hasFocusableChild != b.hasFocusableChild) {
+                return a.hasFocusableChild ? 1 : -1;
+            }
+            if (rescueMode == RESCUE_RETURN_FROM_DETAILS && hasLastMiddleContentRect) {
+                int da = Math.abs(a.rect.centerX() - lastMiddleContentRect.centerX())
+                        + Math.abs(a.rect.centerY() - lastMiddleContentRect.centerY()) * 2;
+                int db = Math.abs(b.rect.centerX() - lastMiddleContentRect.centerX())
+                        + Math.abs(b.rect.centerY() - lastMiddleContentRect.centerY()) * 2;
+                return Integer.compare(da, db);
+            }
+            if (rescueMode == RESCUE_FROM_TOP_BAR || rescueMode == RESCUE_LOST_FOCUS) {
+                // Top-most visible row first; within same row (|top diff| <= 65px), closest horizontally to anchorX
+                if (Math.abs(a.rect.top - b.rect.top) > 65) {
+                    return Integer.compare(a.rect.top, b.rect.top);
+                }
+                return Integer.compare(Math.abs(a.rect.centerX() - targetX), Math.abs(b.rect.centerX() - targetX));
+            }
+            // RESCUE_FROM_BOTTOM_BAR: bottom-most visible poster/button above bottom bar first
+            if (Math.abs(a.rect.bottom - b.rect.bottom) > 65) {
+                return Integer.compare(b.rect.bottom, a.rect.bottom);
+            }
+            return Integer.compare(Math.abs(a.rect.centerX() - targetX), Math.abs(b.rect.centerX() - targetX));
+        });
+    }
+
+    private static void recycleCandidates(List<FocusCandidate> list) {
+        if (list == null) {
+            return;
+        }
+        for (FocusCandidate c : list) {
+            if (c != null && c.node != null) {
+                try {
+                    c.node.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        list.clear();
     }
 
     private void dispatchPosterFocusRescueSwipe(boolean upward) {
         float x = screenW * 0.5f;
-        // 140px over 160ms reliably exceeds Android/Compose touchSlop on 240dpi to engage lolomo_scrollable_column
-        // and clear stuck Android FocusFinder state on the sibling top/bottom bar ComposeViews.
-        float startY = upward ? screenH * 0.56f : screenH * 0.43f;
-        float endY = upward ? screenH * 0.43f : screenH * 0.56f;
+        float startY = upward ? screenH * 0.55f : screenH * 0.44f;
+        float endY = upward ? screenH * 0.44f : screenH * 0.55f;
         Path p = new Path();
         p.moveTo(x, startY);
         p.lineTo(x, endY);
-        GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(p, 0L, 160L);
+        GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(p, 0L, 145L);
         dispatchGesture(new GestureDescription.Builder().addStroke(stroke).build(), null, null);
     }
 
     // =========================================================================
-    // BUG 1 FIX: Detect & Control "Are you still watching?" (Interrupter) Prompts
+    // Player Prompt ("还在吗？" Interrupter) Detection & Control
     // =========================================================================
 
     private List<Rect> findActivePlayerPromptButtons() {
         List<Rect> results = new ArrayList<>();
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
             return results;
         }
         try {
-            int[] budget = new int[]{65};
             List<Rect> interrupterBtns = new ArrayList<>();
             List<Rect> genericPromptBtns = new ArrayList<>();
-            collectPlayerPromptButtons(root, 0, budget, interrupterBtns, genericPromptBtns);
+            for (AccessibilityNodeInfo root : roots) {
+                collectPlayerPromptButtons(root, 0, new int[]{240}, interrupterBtns, genericPromptBtns);
+            }
             results.addAll(!interrupterBtns.isEmpty() ? interrupterBtns : genericPromptBtns);
             Collections.sort(results, (a, b) -> {
                 if (Math.abs(a.top - b.top) > 20) {
@@ -827,14 +1847,14 @@ public class NetflixRemoteService extends AccessibilityService {
                 return Integer.compare(a.left, b.left);
             });
         } finally {
-            root.recycle();
+            recycleAll(roots);
         }
         return results;
     }
 
     private void collectPlayerPromptButtons(AccessibilityNodeInfo node, int depth, int[] budget,
                                             List<Rect> interrupterBtns, List<Rect> genericBtns) {
-        if (node == null || depth > 12 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return;
         }
         budget[0]--;
@@ -855,7 +1875,6 @@ public class NetflixRemoteService extends AccessibilityService {
 
         if (matchesPlayerPromptLabel(txt) || matchesPlayerPromptLabel(desc)) {
             Rect r = new Rect();
-            // Prefer clickable parent container's full button bounds when the matched node is an inner TextView
             AccessibilityNodeInfo parent = node.getParent();
             if (!node.isClickable() && parent != null && parent.isClickable()) {
                 parent.getBoundsInScreen(r);
@@ -870,7 +1889,7 @@ public class NetflixRemoteService extends AccessibilityService {
             }
         }
 
-        int count = Math.min(node.getChildCount(), 16);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -907,7 +1926,6 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private void handlePlayerPromptKey(int keyCode) {
-        // Re-validate live prompt buttons in case the prompt dismissed on its own
         List<Rect> fresh = findActivePlayerPromptButtons();
         if (fresh.isEmpty()) {
             promptButtonRects.clear();
@@ -962,7 +1980,6 @@ public class NetflixRemoteService extends AccessibilityService {
         handler.removeCallbacks(nativeHoldSyncTicker);
 
         if (currentMode == MODE_PLAYBACK) {
-            // If an Interrupter / PostPlay prompt is up, open free cursor instead of subtitle picker
             List<Rect> promptBtns = findActivePlayerPromptButtons();
             if (!promptBtns.isEmpty()) {
                 promptButtonRects.clear();
@@ -1003,13 +2020,12 @@ public class NetflixRemoteService extends AccessibilityService {
                 }
             }
         } else {
-            // MODE_FREE_CURSOR -> back to MODE_PLAYBACK (if in player) or MODE_NATIVE_FOCUS (if browsing)
             if (inPlayerActivity) {
                 currentMode = MODE_PLAYBACK;
                 showHud("🎬 已恢复观影按键模式");
             } else {
                 currentMode = MODE_NATIVE_FOCUS;
-                scheduleNativeFocusSync();
+                scheduleNativeFocusSync(true);
                 showHud("🟨 已切回智能卡片焦点框模式 (跟随遥控器选中项自动高亮)");
             }
             if (overlayView != null) {
@@ -1071,8 +2087,6 @@ public class NetflixRemoteService extends AccessibilityService {
                 dispatchTap(wokenBtn.exactCenterX(), wokenBtn.exactCenterY());
                 enterSubtitleCursorDelayed(340L);
             } else {
-                // Emergency fallback: if OSD did not appear (e.g. an unknown dialog is blocking player),
-                // give the user a movable free cursor right away so they are never stuck!
                 currentMode = MODE_FREE_CURSOR;
                 cursorX = screenW * 0.5f;
                 cursorY = screenH * 0.5f;
@@ -1164,14 +2178,22 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private void selectPreviousEpisodeInDrawer(boolean allowScrollRetry) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
             return;
         }
         try {
-            int[] budget = new int[]{60};
-            AccessibilityNodeInfo list = findEpisodeListNode(root, 0, budget);
+            AccessibilityNodeInfo list = null;
+            for (AccessibilityNodeInfo r : roots) {
+                list = findEpisodeListNode(r, 0, new int[]{240});
+                if (list != null) {
+                    break;
+                }
+            }
             if (list == null || list.getChildCount() == 0) {
+                if (list != null) {
+                    list.recycle();
+                }
                 return;
             }
             int count = list.getChildCount();
@@ -1218,12 +2240,12 @@ public class NetflixRemoteService extends AccessibilityService {
             }
             list.recycle();
         } finally {
-            root.recycle();
+            recycleAll(roots);
         }
     }
 
     private boolean hasNodeIdBounded(AccessibilityNodeInfo node, String targetId, int depth, int[] budget) {
-        if (node == null || depth > 9 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return false;
         }
         budget[0]--;
@@ -1231,7 +2253,7 @@ public class NetflixRemoteService extends AccessibilityService {
         if (id != null && id.contains(targetId)) {
             return true;
         }
-        int count = Math.min(node.getChildCount(), 10);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1246,7 +2268,7 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private AccessibilityNodeInfo findEpisodeListNode(AccessibilityNodeInfo node, int depth, int[] budget) {
-        if (node == null || depth > 7 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return null;
         }
         budget[0]--;
@@ -1254,7 +2276,7 @@ public class NetflixRemoteService extends AccessibilityService {
         if ("android:id/list".equals(id)) {
             return AccessibilityNodeInfo.obtain(node);
         }
-        int count = Math.min(node.getChildCount(), 12);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1269,7 +2291,7 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private boolean hasPlayEpisodeDescendant(AccessibilityNodeInfo node, int depth) {
-        if (node == null || depth > 5) {
+        if (node == null || depth > 8) {
             return false;
         }
         CharSequence descCs = node.getContentDescription();
@@ -1279,7 +2301,7 @@ public class NetflixRemoteService extends AccessibilityService {
                 return true;
             }
         }
-        int count = Math.min(node.getChildCount(), 10);
+        int count = Math.min(node.getChildCount(), 16);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1294,7 +2316,7 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private boolean isEpisodeNumberOne(AccessibilityNodeInfo node, int depth) {
-        if (node == null || depth > 5) {
+        if (node == null || depth > 8) {
             return false;
         }
         CharSequence txtCs = node.getText();
@@ -1311,7 +2333,7 @@ public class NetflixRemoteService extends AccessibilityService {
                 return true;
             }
         }
-        int count = Math.min(node.getChildCount(), 10);
+        int count = Math.min(node.getChildCount(), 16);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1328,7 +2350,7 @@ public class NetflixRemoteService extends AccessibilityService {
     private Rect findEpisodePlayThumbBounds(AccessibilityNodeInfo card) {
         Rect cardRect = new Rect();
         card.getBoundsInScreen(cardRect);
-        int count = Math.min(card.getChildCount(), 10);
+        int count = Math.min(card.getChildCount(), 16);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = card.getChild(i);
             if (child == null) {
@@ -1348,21 +2370,26 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private Rect findNodeBoundsByIdOrDesc(String idToken, String descZh, String descEn) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
             return null;
         }
         try {
-            int[] budget = new int[]{65};
-            return searchBoundsByIdOrDesc(root, idToken, descZh, descEn, 0, budget);
+            for (AccessibilityNodeInfo root : roots) {
+                Rect found = searchBoundsByIdOrDesc(root, idToken, descZh, descEn, 0, new int[]{240});
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
         } finally {
-            root.recycle();
+            recycleAll(roots);
         }
     }
 
     private Rect searchBoundsByIdOrDesc(AccessibilityNodeInfo node, String idToken, String descZh, String descEn,
                                         int depth, int[] budget) {
-        if (node == null || depth > 11 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return null;
         }
         budget[0]--;
@@ -1381,7 +2408,7 @@ public class NetflixRemoteService extends AccessibilityService {
                 return r;
             }
         }
-        int count = Math.min(node.getChildCount(), 14);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1396,21 +2423,26 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private Rect findNodeBoundsByText(String textZh, String textEn) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
             return null;
         }
         try {
-            int[] budget = new int[]{85};
-            return searchBoundsByText(root, textZh, textEn, 0, budget);
+            for (AccessibilityNodeInfo root : roots) {
+                Rect found = searchBoundsByText(root, textZh, textEn, 0, new int[]{260});
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
         } finally {
-            root.recycle();
+            recycleAll(roots);
         }
     }
 
     private Rect searchBoundsByText(AccessibilityNodeInfo node, String textZh, String textEn,
                                     int depth, int[] budget) {
-        if (node == null || depth > 11 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return null;
         }
         budget[0]--;
@@ -1423,7 +2455,7 @@ public class NetflixRemoteService extends AccessibilityService {
                 return r;
             }
         }
-        int count = Math.min(node.getChildCount(), 16);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1438,27 +2470,29 @@ public class NetflixRemoteService extends AccessibilityService {
     }
 
     private void injectSearchQueryBounded(String query) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
+        List<AccessibilityNodeInfo> roots = collectNetflixApplicationRoots();
+        if (roots.isEmpty()) {
             return;
         }
         try {
-            int[] budget = new int[]{60};
-            AccessibilityNodeInfo edit = findEditTextBounded(root, 0, budget);
-            if (edit != null) {
-                Bundle args = new Bundle();
-                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
-                edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                edit.recycle();
-                showHud("🔍 已填入搜索词: " + query);
+            for (AccessibilityNodeInfo root : roots) {
+                AccessibilityNodeInfo edit = findEditTextBounded(root, 0, new int[]{240});
+                if (edit != null) {
+                    Bundle args = new Bundle();
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
+                    edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                    edit.recycle();
+                    showHud("🔍 已填入搜索词: " + query);
+                    return;
+                }
             }
         } finally {
-            root.recycle();
+            recycleAll(roots);
         }
     }
 
     private AccessibilityNodeInfo findEditTextBounded(AccessibilityNodeInfo node, int depth, int[] budget) {
-        if (node == null || depth > 7 || budget[0] <= 0) {
+        if (node == null || depth > MAX_TREE_DEPTH || budget[0] <= 0) {
             return null;
         }
         budget[0]--;
@@ -1466,7 +2500,7 @@ public class NetflixRemoteService extends AccessibilityService {
         if (cls != null && cls.toString().contains("EditText")) {
             return AccessibilityNodeInfo.obtain(node);
         }
-        int count = Math.min(node.getChildCount(), 12);
+        int count = Math.min(node.getChildCount(), MAX_CHILDREN_PER_NODE);
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
@@ -1540,6 +2574,45 @@ public class NetflixRemoteService extends AccessibilityService {
         }
     }
 
+    private void scheduleDiagFlush() {
+        if (!debugTelemetryEnabled) {
+            return;
+        }
+        handler.removeCallbacks(flushDiagTask);
+        handler.postDelayed(flushDiagTask, 220L);
+    }
+
+    private void flushDiagnosticsAsync() {
+        final Properties p = new Properties();
+        p.setProperty("netflix_fg", Boolean.toString(netflixForeground));
+        p.setProperty("mode", Integer.toString(currentMode));
+        p.setProperty("in_player", Boolean.toString(inPlayerActivity));
+        p.setProperty("has_focus", Boolean.toString(hasNativeFocus));
+        p.setProperty("fallback_target", Boolean.toString(usingFallbackHighlightTarget));
+        p.setProperty("focus_rect", String.format(java.util.Locale.US, "[%.0f,%.0f][%.0f,%.0f]",
+                nativeFocusRect.left, nativeFocusRect.top, nativeFocusRect.right, nativeFocusRect.bottom));
+        p.setProperty("focus_id", diagFocusId);
+        p.setProperty("focus_cls", diagFocusCls);
+        p.setProperty("zone", Integer.toString(lastKnownFocusZone));
+        p.setProperty("win_count", Integer.toString(diagNetflixWinCount));
+        p.setProperty("last_event", diagLastEvent);
+        p.setProperty("last_rescue", diagLastRescue);
+        p.setProperty("overlay_added", Boolean.toString(overlayAdded));
+        p.setProperty("updated_at", Long.toString(System.currentTimeMillis()));
+        final File f = new File(VpnConfigManager.getVpnDir(this), "remote_diag.properties");
+        try {
+            diagIoExecutor.execute(() -> VpnConfigManager.saveProps(f, p));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String shorten(String s, int max) {
+        if (s == null) {
+            return "";
+        }
+        return s.length() <= max ? s : s.substring(s.length() - max);
+    }
+
     private void syncRemoteKeyPrefs() {
         File f = VpnConfigManager.getPrefsFile(this);
         long ino = -1L;
@@ -1557,7 +2630,6 @@ public class NetflixRemoteService extends AccessibilityService {
             mtime = f.lastModified();
             size = f.length();
         }
-        // O(1) stat(2) fast path: atomic renameTo() in saveProps() guarantees a new inode on every write
         if (ino == lastPrefsInode && mtime == lastPrefsMtime && size == lastPrefsSize) {
             return;
         }
@@ -1736,13 +2808,14 @@ public class NetflixRemoteService extends AccessibilityService {
                 float textW = hudTextPaint.measureText(hudText);
                 float padX = 22f;
                 float boxW = textW + padX * 2f;
-                float boxH = 48f;
-                float left = Math.max(20f, screenW - boxW - 32f);
-                float top = 24f;
+                float boxH = 46f;
+                // Center horizontally in the top header band so top-right Download/Notification icons stay uncovered
+                float left = Math.max(20f, (screenW - boxW) * 0.5f);
+                float top = 16f;
                 tmpRect.set(left, top, left + boxW, top + boxH);
                 canvas.drawRoundRect(tmpRect, 12f, 12f, hudBg);
                 canvas.drawRoundRect(tmpRect, 12f, 12f, hudBorder);
-                canvas.drawText(hudText, left + padX, top + 32f, hudTextPaint);
+                canvas.drawText(hudText, left + padX, top + 31f, hudTextPaint);
             }
         }
 

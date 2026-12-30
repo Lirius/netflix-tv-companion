@@ -52,8 +52,15 @@ public class Z7xVpnService extends VpnService {
     private static final String CHANNEL_ID = "z7x_vpn_channel";
     private static final int NOTIF_ID = 1001;
 
+    private static volatile boolean tunnelRunningStatic = false;
+
+    public static boolean isTunnelActive() {
+        return tunnelRunningStatic;
+    }
+
     private final Object lock = new Object();
     private final Object accHealLock = new Object();
+    private final java.util.concurrent.atomic.AtomicBoolean accHealRunning = new java.util.concurrent.atomic.AtomicBoolean(false);
     private final long serviceCreatedAt = System.currentTimeMillis();
     private volatile long lastAccHealAt = 0L;
     private volatile boolean active = false;
@@ -93,7 +100,7 @@ public class Z7xVpnService extends VpnService {
         }
         if (ACTION_HEAL_ACC.equals(action)) {
             ensureForegroundNotification("Netflix 极简分应用隧道运行中");
-            new Thread(() -> maybeSelfHealAccessibility("manual-heal", true), "z7x-acc-heal").start();
+            triggerSelfHealAccessibilityAsync("manual-heal", true);
             return START_STICKY;
         }
         ensureForegroundNotification("Netflix 极简分应用隧道运行中");
@@ -224,7 +231,7 @@ public class Z7xVpnService extends VpnService {
             Log.i(TAG, "STR wake (" + reason + "): flushing stale overnight sockets & refreshing best node");
             MihomoApiClient.closeAllConnections(Z7xVpnService.this);
             MihomoApiClient.triggerGroupDelayTest(Z7xVpnService.this);
-            maybeSelfHealAccessibility("str-wake:" + reason, false);
+            triggerSelfHealAccessibilityAsync("str-wake:" + reason, false);
             writeStatus(true, "运行中");
         }, "z7x-str-wake").start();
     }
@@ -340,6 +347,7 @@ public class Z7xVpnService extends VpnService {
                 appliedAllowedCount = allowedCount;
                 appliedAllowedSig = VpnConfigManager.formatAllowedAppsSignature(actuallyApplied);
                 active = true;
+                tunnelRunningStatic = true;
                 writeStatus(true, "运行中");
                 startWatchdogLocked();
                 Log.i(TAG, "Z7x Per-App VPN started cleanly (allowedApps=" + allowedCount + ")");
@@ -350,7 +358,7 @@ public class Z7xVpnService extends VpnService {
                     } catch (InterruptedException ignored) {
                         return;
                     }
-                    maybeSelfHealAccessibility("vpn-started", false);
+                    triggerSelfHealAccessibilityAsync("vpn-started", false);
                 }, "z7x-acc-check").start();
             } catch (Exception e) {
                 Log.e(TAG, "Failed starting tunnel", e);
@@ -391,9 +399,9 @@ public class Z7xVpnService extends VpnService {
             pb.redirectErrorStream(true);
             pb.redirectOutput(logFile);
             Map<String, String> env = pb.environment();
-            // Balanced Go memory limit: avoids GC CPU thrashing during video chunk bursts while staying <35MB
-            env.put("GOMEMLIMIT", "44MiB");
-            env.put("GOGC", "60");
+            // Tight Go memory cap for 2 GB RAM projectors: prevents 44 MB heap spikes during 1080p trailer bursts
+            env.put("GOMEMLIMIT", "22MiB");
+            env.put("GOGC", "35");
             env.put("SAFE_PATHS", vpnDir.getAbsolutePath());
 
             mihomoProcess = pb.start();
@@ -449,7 +457,9 @@ public class Z7xVpnService extends VpnService {
                         }
                         writeStatus(active && isMihomoAlive() && TProxyService.TProxyIsRunning(), "运行中");
                     }
-                    maybeSelfHealAccessibility("watchdog", false);
+                    if (!NetflixRemoteService.isServiceAlive()) {
+                        triggerSelfHealAccessibilityAsync("watchdog", false);
+                    }
                 } catch (InterruptedException e) {
                     break;
                 } catch (Exception e) {
@@ -472,6 +482,7 @@ public class Z7xVpnService extends VpnService {
     private void stopTunnelInternal() {
         synchronized (lock) {
             active = false;
+            tunnelRunningStatic = false;
             if (watchdogThread != null) {
                 watchdogThread.interrupt();
                 watchdogThread = null;
@@ -586,12 +597,42 @@ public class Z7xVpnService extends VpnService {
         VpnConfigManager.saveProps(VpnConfigManager.getStatusFile(this), p);
     }
 
+    private void triggerSelfHealAccessibilityAsync(final String reason, final boolean forceNow) {
+        if (NetflixRemoteService.isServiceAlive()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!forceNow && (now - serviceCreatedAt < 2500L)) {
+            return;
+        }
+        long cooldown = forceNow ? 3000L : 15_000L;
+        if (now - lastAccHealAt < cooldown) {
+            return;
+        }
+        if (!accHealRunning.compareAndSet(false, true)) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                maybeSelfHealAccessibility(reason, forceNow);
+            } finally {
+                accHealRunning.set(false);
+            }
+        }, "z7x-acc-rebind");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /**
      * Self-heals Android 9's notorious AccessibilityManagerService `DEAD` zombie connection bug:
      * when `:vpn` is killed during STR standby or LMK and respawned by Always-On VPN, Android 9
      * leaves `NetflixRemoteService` listed in `enabled_accessibility_services` yet stuck in `DEAD`
      * state without rebinding. If `WRITE_SECURE_SETTINGS` was granted once via ADB, toggle ONLY our
      * own component entry (preserving OEM services like `com.xgimi.duertts`) to trigger an instant rebind.
+     *
+     * Invariant: ALWAYS runs on an uninterruptible dedicated thread and restores `fullComp` inside
+     * `finally`, so a concurrent VPN reload (`watchdogThread.interrupt()`) can NEVER leave our
+     * component stripped from `enabled_accessibility_services`.
      */
     private void maybeSelfHealAccessibility(String reason, boolean forceNow) {
         if (NetflixRemoteService.isServiceAlive()) {
@@ -653,6 +694,7 @@ public class Z7xVpnService extends VpnService {
 
             lastAccHealAt = curNow;
             Log.w(TAG, "Detected DEAD AccessibilityService (" + reason + "); self-healing rebind while preserving other services");
+            boolean removedTemporarily = false;
             try {
                 String withoutOurs = others.toString();
                 if (withoutOurs.isEmpty()) {
@@ -661,40 +703,53 @@ public class Z7xVpnService extends VpnService {
                 } else {
                     Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, withoutOurs);
                 }
+                removedTemporarily = true;
                 Thread.sleep(450L);
-
-                // Re-read in case another service updated the list during the 450ms window
-                String refreshed = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                StringBuilder rebuilt = new StringBuilder();
-                if (!TextUtils.isEmpty(refreshed)) {
-                    for (String entry : refreshed.split(":")) {
-                        String trimmed = entry.trim();
-                        if (!trimmed.isEmpty()
-                                && !fullComp.equalsIgnoreCase(trimmed)
-                                && !shortComp.equalsIgnoreCase(trimmed)) {
-                            if (rebuilt.length() > 0) {
-                                rebuilt.append(':');
-                            }
-                            rebuilt.append(trimmed);
-                        }
+            } catch (Throwable t) {
+                Log.w(TAG, "Accessibility self-heal sleep interrupted", t);
+            } finally {
+                if (removedTemporarily) {
+                    try {
+                        restoreOursInAccessibilitySettings(cr, fullComp, shortComp);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Failed restoring accessibility entry in finally", t);
                     }
                 }
-                if (rebuilt.length() > 0) {
-                    rebuilt.append(':');
-                }
-                rebuilt.append(fullComp);
-                Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rebuilt.toString());
-                Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            }
 
+            try {
                 Thread.sleep(900L);
                 Log.i(TAG, "Accessibility self-heal completed (" + reason + "): alive=" + NetflixRemoteService.isServiceAlive());
                 if (active) {
                     writeStatus(true, "运行中");
                 }
-            } catch (Throwable t) {
-                Log.w(TAG, "Accessibility self-heal failed", t);
+            } catch (Throwable ignored) {
             }
         }
+    }
+
+    private static void restoreOursInAccessibilitySettings(ContentResolver cr, String fullComp, String shortComp) {
+        String refreshed = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        StringBuilder rebuilt = new StringBuilder();
+        if (!TextUtils.isEmpty(refreshed)) {
+            for (String entry : refreshed.split(":")) {
+                String trimmed = entry.trim();
+                if (!trimmed.isEmpty()
+                        && !fullComp.equalsIgnoreCase(trimmed)
+                        && !shortComp.equalsIgnoreCase(trimmed)) {
+                    if (rebuilt.length() > 0) {
+                        rebuilt.append(':');
+                    }
+                    rebuilt.append(trimmed);
+                }
+            }
+        }
+        if (rebuilt.length() > 0) {
+            rebuilt.append(':');
+        }
+        rebuilt.append(fullComp);
+        Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rebuilt.toString());
+        Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
     }
 
     private void acquireLocks() {
